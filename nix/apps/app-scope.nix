@@ -2,7 +2,7 @@
   name,
   modules,
   pkgs,
-  craneLib,
+  crane,
   version,
   buildId,
   artifact,
@@ -10,6 +10,7 @@
   advisoryDb ? null,
 }:
 let
+  craneLib = crane.mkLib pkgs;
   wayland = pkgs.callPackage ./wayland/app-support.nix {
     dbus = pkgs.dbus-session;
     inherit name;
@@ -29,7 +30,19 @@ let
   teka.appId = name;
   teka.appDir = "usr/lib/teka/app";
   teka.lib = {
-    buildRustApp = pkgs.callPackage ./app-crate.nix { inherit craneLib advisoryDb; };
+    buildRustApp =
+      {
+        static ? true,
+        ...
+      }@args:
+      let
+        appPkgs = if static then pkgs.pkgsStatic else pkgs;
+        build = appPkgs.callPackage ./app-crate.nix {
+          inherit advisoryDb;
+          craneLib = crane.mkLib appPkgs;
+        };
+      in
+      build (removeAttrs args [ "static" ]);
     inherit wayland;
     tekaRunner = pkgs.callPackage ../packages/teka-runner.nix { inherit craneLib; };
     mkAppImage = import ./app-recipe.nix {

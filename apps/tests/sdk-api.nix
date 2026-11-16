@@ -7,7 +7,7 @@ let
     inherit pkgs;
     name = "wayland-library-path-check";
     modules = [ ];
-    craneLib = sdk.inputs.crane.mkLib pkgs;
+    inherit (sdk.inputs) crane;
     manifest = ./fixtures/manifest.json;
     inherit (lib.importJSON ./fixtures/manifest.json) version;
     buildId = "20260102030405.gabc1234.nf16d05e";

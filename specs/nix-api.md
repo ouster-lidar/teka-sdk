@@ -61,7 +61,7 @@ Static web apps still need a primary service. Use `Type = "oneshot"; ExecStart =
 
 ### Recipe helpers
 
-- `teka.lib.buildRustApp` takes exactly one of `srcDir` (a crate directory) and `src` (a source tree with evaluation-readable Cargo metadata and lockfile). It accepts standard `nativeBuildInputs`, `buildInputs`, and `meta`. A local dependency on the bundled SDK uses `path = "../../../crates/teka"`. The result exposes `tests.clippy`, `tests.fmt`, and optional `tests.audit` for inclusion in flake checks.
+- `teka.lib.buildRustApp` takes exactly one of `srcDir` (a crate directory) and `src` (a source tree with evaluation-readable Cargo metadata and lockfile). It accepts standard `nativeBuildInputs`, `buildInputs`, and `meta`. It builds with static musl by default. Set `static = false` when the executable must load host plugins or shared libraries. A local dependency on the bundled SDK uses `path = "../../../crates/teka"`. The result exposes `tests.clippy`, `tests.fmt`, and optional `tests.audit` for inclusion in flake checks.
 - `teka.lib.tekaRunner` supplies the runner for the app target.
 - `teka.lib.wayland` provides `dbus`, `fontsConf`, `mesaLlvmPreload`, and `rootPackage`. The Wayland profile adds default files, loads `/etc/teka/wlroots.env`, and runs host checks. Use `hostEtcBindPaths` for host `/etc` binds. The `mkShellEnv { clientPath, clientLd }` snippet puts client tools first on `PATH` and host libraries first on `LD_LIBRARY_PATH`.
 

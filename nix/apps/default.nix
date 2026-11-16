@@ -143,7 +143,7 @@ let
             inherit (app) manifest version;
             modules = app.modules ++ modules;
             advisoryDb = if audit then rustsecAdvisoryDb else null;
-            craneLib = crane.mkLib pkgs;
+            inherit crane;
           };
         in
         (pkgs.newScope { inherit teka; }) app.package { }
