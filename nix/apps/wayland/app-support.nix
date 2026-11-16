@@ -79,7 +79,7 @@ let
 
   # Preload LLVM for the second GLFW context when host Mesa's RUNPATH cannot
   # resolve it. Copy only the shared library to avoid embedding the LLVM package.
-  mesaLlvm = runCommand "${name}-libllvm-preload" { } ''
+  mesaLlvm = runCommand "teka-mesa-libllvm-preload" { } ''
     mkdir -p "$out/lib"
     src=${mesa.llvmPackages.libllvm.lib}/lib
     ver=$(basename "$(readlink -f "$src/libLLVM.so")")
