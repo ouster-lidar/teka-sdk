@@ -59,9 +59,16 @@ let
   # A local IPv6 address can satisfy network-online before DHCP has an IPv4 route.
   # The managed DHCP allocator makes client address-conflict probes unnecessary.
   dhcp = "[Service]\nExecStart=\nExecStart=${builder.nixosConfig.systemd.services.dhcpcd.serviceConfig.ExecStart} --waitip=4 --nodelay --noarp\n";
-  # Stage the private host key outside the store without rebuilding the cached guest.
-  keys = "[Service]\nExecStartPost=${builder.nixosConfig.system.path}/bin/install -m 0600 /var/keys/ssh_host_ed25519_key /run/builder-keys/ssh_host_ed25519_key\nExecStartPost=${builder.nixosConfig.system.path}/bin/ln -sfn ${shellProfile} /etc/profile.local\nExecStartPost=${builder.nixosConfig.systemd.package}/bin/systemd-sysusers --inline \"m builder systemd-journal\"\n";
-  hostKey = "[Service]\nBindReadOnlyPaths=/run/builder-keys/ssh_host_ed25519_key:/etc/ssh/ssh_host_ed25519_key\nBindReadOnlyPaths=/run/builder-keys/ssh_host_ed25519_key.pub:/etc/ssh/ssh_host_ed25519_key.pub\n";
+  # Share the setup script to stay within the ARM64 kernel command-line limit.
+  guestSetup = pkgs.writeText "teka-build-vm-setup" ''
+    set -eu
+    install -m 0600 /var/keys/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key
+    install -m 0644 /var/keys/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub
+    ln -sfn ${shellProfile} /nix/var/nix/gcroots/teka-build-vm-profile
+    ln -sfn ${shellProfile} /etc/profile.local
+    systemd-sysusers --inline "m builder systemd-journal"
+  '';
+  keys = "[Service]\nExecStartPost=/bin/sh /var/keys/teka-build-vm-setup\n";
   # Keep cache configuration in the runner so first setup can use the cached guest.
   cacheEnvironment =
     "NIX_CONFIG=build-dir = /nix/.rw-store/builds\n"
@@ -81,20 +88,21 @@ let
     swap="$(${pkgs.coreutils}/bin/dirname "$config")/swap.img"
     umask 077
     ${pkgs.coreutils}/bin/truncate -s 8G "$swap"
+    ${pkgs.coreutils}/bin/install -m 0644 ${guestSetup} "$KEYS/teka-build-vm-setup"
     ${lib.getExe pkgs.jq} \
       --argjson cpus "$TEKA_VM_CPUS" \
       --argjson memory "$TEKA_VM_MEMORY_MIB" \
       --arg dropin ${lib.escapeShellArg "[Socket]\nPollLimitIntervalSec=5s\n"} \
       --arg dhcp ${lib.escapeShellArg dhcp} \
       --arg keys ${lib.escapeShellArg keys} \
-      --arg hostKey ${lib.escapeShellArg hostKey} \
       --arg caches ${lib.escapeShellArg caches} \
       --arg swapDisk "$swap" \
       'if (.disks | length) != 2 then error("expected store and data disks before /dev/vdc swap") else . end
        | .cpuCount = $cpus
        | .memorySizeMiB = $memory
        | .disks += [{path: $swapDisk, readOnly: false}]
-       | .cmdline += " systemd.swap-extra=/dev/vdc:x-systemd.makefs systemd.mask=sshd.service systemd.mask=getty@tty1.service systemd.mask=autovt@tty1.service systemd.mask=serial-getty@hvc0.service systemd.setenv=\"NIX_CONFIG=build-dir = /nix/.rw-store/builds\" systemd.set_credential_binary=systemd.unit-dropin.sshd-vsock.socket:\($dropin | @base64) systemd.set_credential_binary=systemd.unit-dropin.dhcpcd.service:\($dhcp | @base64) systemd.set_credential_binary=systemd.unit-dropin.copy-builder-keys.service:\($keys | @base64) systemd.set_credential_binary=systemd.unit-dropin.sshd-vsock@.service:\($hostKey | @base64) systemd.set_credential_binary=systemd.unit-dropin.nix-daemon.service:\($caches | @base64)"' \
+       | .cmdline += " systemd.swap-extra=/dev/vdc:x-systemd.makefs systemd.mask=sshd.service systemd.mask=getty@tty1.service systemd.mask=autovt@tty1.service systemd.mask=serial-getty@hvc0.service systemd.setenv=\"NIX_CONFIG=build-dir = /nix/.rw-store/builds\" systemd.set_credential_binary=systemd.unit-dropin.sshd-vsock.socket:\($dropin | @base64) systemd.set_credential_binary=systemd.unit-dropin.dhcpcd.service:\($dhcp | @base64) systemd.set_credential_binary=systemd.unit-dropin.copy-builder-keys.service:\($keys | @base64) systemd.set_credential_binary=systemd.unit-dropin.nix-daemon.service:\($caches | @base64)"
+       | if (.cmdline | utf8bytelength) >= 2048 then error("VM kernel command line exceeds 2047 bytes") else . end' \
       "$config" > "$config.tmp"
     mv "$config.tmp" "$config"
     exec ${lib.getExe monitor} "$config"
@@ -115,7 +123,6 @@ let
   };
 in
 pkgs.runCommand "teka-build-vm-runtime" { } ''
-  mkdir -p $out/bin $out/share/teka-build-vm
+  mkdir -p $out/bin
   ln -s ${lib.getExe builder.nixosConfig.system.build.vm} $out/bin/teka-build-vm-runner
-  echo ${lib.getExe btop} > $out/share/teka-build-vm/btop
 ''

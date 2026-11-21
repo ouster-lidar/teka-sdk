@@ -90,7 +90,7 @@ printf '%s\n' "$@" > "$MOCK_ROOT/ssh-args"
 printf 'ssh\n' >> "$MOCK_ROOT/ssh-calls"
 case "$*" in
   *'exit 3'*) exit 3 ;;
-  *__teka_ssh_test__*|*'/bin/btop'*) /bin/cat; exit "${MOCK_SSH_EXIT:-0}" ;;
+  *__teka_ssh_test__*|*' btop') /bin/cat; exit "${MOCK_SSH_EXIT:-0}" ;;
   *'getent ahosts cache.nixos.org'*)
     printf 'dns\n' >> "$MOCK_ROOT/network-calls"
     exit "${MOCK_DNS_STATUS:-0}" ;;
@@ -139,10 +139,9 @@ else
   [ "${MOCK_EXIT:-0}" = 0 ] || exit "$MOCK_EXIT"
   runtime="$MOCK_ROOT/data & space/teka-build-vm/runtime"
   if [ ! -f "$runtime/bin/teka-build-vm-runner" ]; then
-    /bin/mkdir -p "$runtime/bin" "$runtime/share/teka-build-vm"
+    /bin/mkdir -p "$runtime/bin"
     printf '#!/bin/sh\nexit 0\n' > "$runtime/bin/teka-build-vm-runner"
     /bin/chmod 755 "$runtime/bin/teka-build-vm-runner"
-    printf '/nix/store/abc-btop/bin/btop\n' > "$runtime/share/teka-build-vm/btop"
   fi
 fi
 "#,
@@ -579,9 +578,7 @@ fn ssh_and_btop_forward_arguments_input_and_exit_status() {
         .env("MOCK_SSH_EXIT", "7")
         .stdin(Stdio::null())
         .checked(7);
-    assert!(host
-        .read("ssh-args")
-        .ends_with("/nix/store/abc-btop/bin/btop\n"));
+    assert!(host.read("ssh-args").ends_with("\nbtop\n"));
     host.vm_missing(&["usage.lock"]);
     host.run(&["stop"]);
     host.command(&["ssh"]).failed();

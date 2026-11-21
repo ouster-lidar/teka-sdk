@@ -123,11 +123,7 @@ pub fn main_entry() -> i32 {
                 vm.stop()?;
             }
             VmCommand::Ssh { args } => return vm.ssh_session(&args),
-            VmCommand::Btop => {
-                vm.initialized()?;
-                let btop = fs::read_to_string(vm.root.join("runtime/share/teka-build-vm/btop"))?;
-                return vm.ssh_session(&[btop.trim().into()]);
-            }
+            VmCommand::Btop => return vm.ssh_session(&["btop".into()]),
             VmCommand::Status => return vm.status(),
             VmCommand::Check => return vm.check(),
         };

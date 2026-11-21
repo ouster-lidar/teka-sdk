@@ -159,10 +159,6 @@ pub fn vm_fixture(root: &Path, private: &str, public: &str) {
             "known_hosts",
             "[127.0.0.1]:31023 ssh-ed25519 AAAA fixture\n",
         ),
-        (
-            "runtime/share/teka-build-vm/btop",
-            "/nix/store/abc-btop/bin/btop\n",
-        ),
         ("runtime.nix", &runtime()),
     ] {
         let path = root.join(name);
