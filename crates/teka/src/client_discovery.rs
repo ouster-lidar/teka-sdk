@@ -59,7 +59,7 @@ fn discovered_device(info: &ResolvedService) -> Result<DiscoveredDevice> {
     } else {
         fullname
     };
-    let mut url = Url::parse("http://localhost/")?;
+    let mut url = Url::parse(&format!("{}://localhost/", super::DEFAULT_SCHEME))?;
     url.set_host(Some(info.host.trim_end_matches('.')))
         .context("invalid mDNS service hostname")?;
     url.set_port(Some(info.port)).unwrap();

@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Prefer HTTPS once boxes support it by default.
+const DEFAULT_SCHEME: &str = "http";
+
 #[derive(Debug)]
 pub struct PasswordRequired;
 
@@ -47,11 +50,10 @@ impl DeviceClient {
             || host
                 .get(..6)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https:"));
-        // Shorthand hosts work, but explicit schemes are recommended for clarity.
         let address = if has_scheme {
             host.to_owned()
         } else {
-            format!("http://{host}")
+            format!("{DEFAULT_SCHEME}://{host}")
         };
         let mut base = Url::parse(&address).context("host must be an HTTP(S) URL")?;
         if !matches!(base.scheme(), "http" | "https")
@@ -257,7 +259,7 @@ pub fn normalize_arch(arch: &str) -> Result<String> {
     }
 }
 
-/// Credential identity must remain independent of DNS and interface changes.
+/// Normalize a connection URL without resolving its hostname.
 pub fn canonical_url(host: &str) -> Result<String> {
     Ok(DeviceClient::base_url(host)?.into())
 }
