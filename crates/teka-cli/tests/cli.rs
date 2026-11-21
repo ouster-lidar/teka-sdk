@@ -1947,9 +1947,9 @@ fn device_status_matches_multiple_known_devices_and_serial_aliases() {
         .unwrap();
     success(&out);
     let text = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(text.matches("Device: ").count(), 2);
+    assert_eq!(text.matches("ID: ").count(), 2);
     assert!(!text.contains("Source: "));
-    assert_eq!(text.matches("\n\nDevice: ").count(), 2);
+    assert_eq!(text.matches("\n\nID: ").count(), 2);
     assert_eq!(server.join().unwrap().len(), 4);
     let out = command()
         .args(["box", "status", "sn-a", "missing"])
@@ -2015,7 +2015,7 @@ fn box_status_identifies_the_selection_source() {
         assert!(String::from_utf8_lossy(&out.stdout)
             .contains("\nCredentials: env\nDNS: ok\nReachable: true\nAuth: disabled\nIPv4: "));
         assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!(
-            "Device list: {source}\n\nDevice: localhost\nURL: {url}/\n"
+            "Device list: {source}\n\nID: localhost\nURL: {url}/\n"
         )));
     }
     assert_eq!(server.join().unwrap().len(), 5);
@@ -2057,7 +2057,7 @@ fn device_status_json_is_keyed_by_hostname() {
         .unwrap();
     success(&out);
     assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!(
-        "Device list: arguments\n\nDevice: 127.0.0.1\nURL: {url}/\n"
+        "Device list: arguments\n\nID: 127.0.0.1\nURL: {url}/\n"
     )));
     assert_eq!(server.join().unwrap().len(), 3);
     assert!(!d.path().join("config/teka/config.json").exists());

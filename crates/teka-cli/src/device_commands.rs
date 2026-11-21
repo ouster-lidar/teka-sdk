@@ -307,12 +307,17 @@ pub fn run(command: DeviceCommand) -> Result<()> {
             if json {
                 println!("{}", json!(status_json(&config, reports)?));
             } else {
+                let (highlight, reset) = if color {
+                    ("\x1b[1;36m", "\x1b[0m")
+                } else {
+                    ("", "")
+                };
                 println!("Device list: {source}\n");
                 for (index, (device, report)) in reports.iter().enumerate() {
                     if index != 0 {
                         println!();
                     }
-                    println!("Device: {}", target_label(&config, device)?);
+                    println!("ID: {highlight}{}{reset}", target_label(&config, device)?);
                     println!("URL: {device}");
                     for (label, key) in [("Credentials", "credentials"), ("DNS", "dns")] {
                         println!("{label}: {}", report[key].as_str().unwrap_or("none"));
