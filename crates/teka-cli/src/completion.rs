@@ -42,12 +42,7 @@ fn parent_shell() -> Option<Shell> {
         let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
         std::path::PathBuf::from(name.trim_end())
     };
-    #[cfg(target_os = "macos")]
-    let path = {
-        // /bin/ps is unavailable in sandboxed macOS builds.
-        std::path::PathBuf::from(libproc::proc_pid::pidpath(pid).ok()?)
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     let path = {
         let output = std::process::Command::new("/bin/ps")
             .args(["-p", &pid.to_string(), "-o", "comm="])

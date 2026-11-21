@@ -11,7 +11,6 @@
   openssl,
   osslsigncode,
   pkg-config,
-  rustPlatform,
   sbsigntool,
   removeReferencesTo,
   portable ? false,
@@ -39,8 +38,7 @@ let
     doCheck = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
     nativeBuildInputs = [
       pkg-config
-    ]
-    ++ lib.optional stdenv.hostPlatform.isDarwin rustPlatform.bindgenHook;
+    ];
     buildInputs = [ opensslPackage ];
     TEKA_VM_NIXPKGS_REV = nixpkgsRev;
   }

@@ -189,6 +189,15 @@ fn detects_shell_and_preserves_explicit_override() {
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains(marker));
 
+        #[cfg(target_os = "macos")]
+        if !Command::new("/bin/ps")
+            .args(["-p", &std::process::id().to_string(), "-o", "comm="])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            // The Darwin build sandbox may block system process inspection.
+            continue;
+        }
         match Command::new(shell)
             .args([
                 "-c",
