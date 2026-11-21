@@ -1,18 +1,11 @@
 use crate::{
     build::{self, BuildSource},
-    device::DeviceClient,
-    device_commands::device_label,
-    target::BoxOptions,
+    device::{check_box_ids, DeviceClient},
+    target::{BoxOptions, BoxTarget},
 };
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
-use std::{
-    collections::{BTreeMap, HashSet},
-    num::NonZeroUsize,
-    path::PathBuf,
-    thread,
-    time::Duration,
-};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf, thread, time::Duration};
 use teka::tpk::{self, Architecture, ComponentType};
 
 /// Pause after remove before install; the device needs a moment to tear down the unit.
@@ -81,33 +74,30 @@ struct DeployTarget {
     client: DeviceClient,
 }
 
-fn prepare_targets(hosts: &[String]) -> Result<Vec<DeployTarget>> {
-    let mut seen = HashSet::new();
-    let mut devices = Vec::with_capacity(hosts.len());
-    for host in hosts {
-        let client = DeviceClient::new(host).with_context(|| format!("invalid host {host}"))?;
-        let normalized = client.endpoint("")?.to_string();
-        if !seen.insert(normalized) {
-            return Err(crate::plugins::usage(format!(
-                "duplicate host URL '{host}'"
-            )));
-        }
-        devices.push((host, client));
-    }
+fn prepare_targets(hosts: &[BoxTarget]) -> Result<Vec<DeployTarget>> {
+    let devices = hosts
+        .iter()
+        .map(|host| {
+            let client = DeviceClient::new(&host.url)
+                .with_context(|| format!("invalid host {}", host.url))?;
+            Ok((host, client))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let mut targets = Vec::with_capacity(devices.len());
     for (host, client) in devices {
+        let label = host.label()?;
         client
             .authenticate()
-            .with_context(|| format!("authenticate {host}"))?;
+            .with_context(|| format!("authenticate {label}"))?;
         let target = format!(
             "{}-linux",
             client
                 .architecture()
-                .with_context(|| format!("read architecture from {host}"))?
+                .with_context(|| format!("read architecture from {label}"))?
         );
         targets.push(DeployTarget {
-            host: device_label(host)?,
+            host: label,
             target,
             client,
         });
@@ -249,7 +239,12 @@ pub fn run(args: DeployOptions) -> Result<()> {
         ));
     }
 
-    let hosts = args.target.required()?;
+    let hosts = args.target.required_targets()?;
+    check_box_ids(
+        hosts
+            .iter()
+            .map(|host| Ok((host.label()?, host.url.as_str()))),
+    )?;
     if file_count > 0 {
         let deployments = args
             .apps

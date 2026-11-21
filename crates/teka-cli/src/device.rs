@@ -1,7 +1,7 @@
 use crate::{device_store, plugins::usage};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::{fs::File, ops::Deref, path::Path};
+use std::{collections::BTreeMap, fs::File, ops::Deref, path::Path};
 use teka::client::{DeviceClient as Client, UploadResponse};
 
 pub use teka::client::{canonical_url, normalize_arch};
@@ -29,11 +29,16 @@ impl DeviceClient {
         if status["needs_setup"] != true && status["enforcement"] != true {
             bail!("device auth status does not allow login or setup");
         }
-        let (password, _) = credentials(&self.endpoint("")?)?;
-        let password = password
+        let endpoint = self.endpoint("")?;
+        let (password, source) = lookup_credentials(&endpoint)?;
+        let saved = password
+            .filter(|_| status["needs_setup"] != true || source == "env")
             .context("device requires a session; set TEKA_PASSWORD or run teka box select")?;
-        self.authenticate_password(&status, &password)?;
-        Ok(Some(password))
+        self.authenticate_password(&status, &saved.password)?;
+        if saved.legacy {
+            device_store::migrate_password(&endpoint, &saved.password)?;
+        }
+        Ok(Some(saved.password))
     }
 
     pub fn install(&self, path: &Path, profile: &str) -> Result<Value> {
@@ -72,13 +77,27 @@ fn print_response(response: UploadResponse) -> Value {
 }
 
 pub fn credentials(device: &str) -> Result<(Option<String>, &'static str)> {
+    let (saved, source) = lookup_credentials(device)?;
+    Ok((saved.map(|saved| saved.password), source))
+}
+
+pub(crate) fn lookup_credentials(
+    device: &str,
+) -> Result<(Option<device_store::SavedPassword>, &'static str)> {
     if let Some(password) = std::env::var("TEKA_PASSWORD")
         .ok()
         .filter(|password| !password.is_empty())
     {
-        return Ok((Some(password), "env"));
+        return Ok((
+            Some(device_store::SavedPassword {
+                password,
+                legacy: false,
+            }),
+            "env",
+        ));
     }
-    let password = device_store::get(&canonical_url(device)?)
+    let password = device_store::connections()?
+        .password(&canonical_url(device)?)
         .context("read device credentials (set TEKA_PASSWORD for automation)")?;
     let source = password.as_ref().map_or("none", |_| "keychain");
     Ok((password, source))
@@ -89,15 +108,54 @@ pub fn required_device(flag: Option<&str>) -> Result<String> {
 }
 
 pub fn parse_device(device: &str) -> Result<String> {
-    canonical_url(device).map_err(|error| usage(error.to_string()))
+    let url = canonical_url(device).map_err(|error| usage(error.to_string()))?;
+    box_hostname(&url).map_err(|error| usage(error.to_string()))?;
+    Ok(url)
 }
 
-pub(crate) fn short_hostname(url: &reqwest::Url) -> Result<&str> {
-    let host = url.host_str().context("device URL has no hostname")?;
-    Ok(url
-        .domain()
-        .and_then(|domain| domain.split_once('.'))
-        .map_or(host, |(hostname, _)| hostname))
+pub(crate) fn box_hostname(device: &str) -> Result<String> {
+    let url = reqwest::Url::parse(device)?;
+    Ok(dns_hostname(&url)?
+        .or_else(|| url.host_str())
+        .context("device URL has no hostname")?
+        .to_owned())
+}
+
+pub(crate) fn dns_hostname(url: &reqwest::Url) -> Result<Option<&str>> {
+    let Some(domain) = url.domain() else {
+        return Ok(None);
+    };
+    domain
+        .split('.')
+        .next()
+        .filter(|hostname| !hostname.is_empty())
+        .map(Some)
+        .context("device URL has no hostname")
+}
+
+pub(crate) fn check_hostnames<'a>(endpoints: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let hosts = endpoints
+        .into_iter()
+        .map(|endpoint| Ok((box_hostname(endpoint)?, endpoint)));
+    check_box_ids(hosts)
+}
+
+pub(crate) fn check_box_ids<'a>(
+    targets: impl IntoIterator<Item = Result<(String, &'a str)>>,
+) -> Result<()> {
+    let mut hosts = BTreeMap::new();
+    for target in targets {
+        let (hostname, endpoint) = target?;
+        if let Some(previous) = hosts.insert(hostname.clone(), endpoint) {
+            if previous == endpoint {
+                return Err(usage(format!("duplicate box target {endpoint}")));
+            }
+            return Err(usage(format!(
+                "box hostname {hostname:?} matches both {previous} and {endpoint}; specify one endpoint"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub fn select_device(flag: Option<&str>) -> Result<Option<String>> {

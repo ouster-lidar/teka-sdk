@@ -1,8 +1,11 @@
 use crate::{
     build_check,
-    device::{credentials, parse_device, short_hostname, DeviceClient},
-    device_store::{self, save_connection, Metadata},
-    target::BoxOptions,
+    device::{
+        box_hostname, check_box_ids, check_hostnames, dns_hostname, lookup_credentials,
+        parse_device, DeviceClient,
+    },
+    device_store::{self, Connection, Metadata},
+    target::{BoxOptions, BoxTarget},
 };
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
@@ -10,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::IsTerminal,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -33,7 +36,7 @@ pub enum DeviceCommand {
     },
     /// Authenticate and select default deployment targets
     Select {
-        /// Match all devices by hostname, part number, or serial; HTTP(S) URLs are accepted directly
+        /// Select a saved box ID, match by hostname, part number, or serial, or pass an HTTP(S) URL
         patterns: Vec<String>,
     },
     /// Forget known devices and their saved credentials
@@ -65,15 +68,19 @@ pub fn run(command: DeviceCommand) -> Result<()> {
             if network {
                 let devices = discover_devices(timeout, json, &patterns)?;
                 let mut seen = BTreeSet::new();
-                let devices = discovery_status(
-                    devices
-                        .into_iter()
-                        .filter(|device| matches_discovered(device, &patterns))
-                        .filter(|device| {
-                            seen.insert(device_identity(&device.url, device.sn.as_deref()))
-                        })
-                        .collect(),
-                );
+                let devices: Vec<_> = devices
+                    .into_iter()
+                    .filter(|device| matches_discovered(device, &patterns))
+                    .filter(|device| {
+                        seen.insert(device_identity(&device.url, device.sn.as_deref()))
+                    })
+                    .collect();
+                if let Err(error) =
+                    check_hostnames(devices.iter().map(|device| device.url.as_str()))
+                {
+                    eprintln!("teka: {error}");
+                }
+                let devices = discovery_status(devices)?;
                 if json {
                     println!("{}", serde_json::to_string(&devices)?);
                 } else {
@@ -86,36 +93,59 @@ pub fn run(command: DeviceCommand) -> Result<()> {
                 }
             } else {
                 let config = device_store::connections()?;
-                let devices = known_devices(&config);
-                let devices: Vec<_> = devices
+                let boxes: Vec<_> = config
+                    .boxes
                     .iter()
-                    .filter(|(url, metadata)| matches_patterns(url, metadata, &patterns))
+                    .filter(|(id, record)| {
+                        matches_patterns(Some(id), &record.url, &record.metadata, &patterns)
+                    })
                     .collect();
                 if json {
-                    println!("{}", json!(devices.iter().map(|(url, metadata)| json!({
-                        "url": url, "selected": config.selected_devices.contains(*url), "pn": metadata.pn, "sn": metadata.sn
-                    })).collect::<Vec<_>>()));
+                    println!(
+                        "{}",
+                        json!(boxes.iter().map(|(hostname, record)| json!({
+                        "hostname": hostname, "url": record.url, "selected": record.selected,
+                        "pn": record.metadata.pn, "sn": record.metadata.sn
+                    })).collect::<Vec<_>>())
+                    );
                 } else {
-                    for (url, _) in devices {
-                        let marker = if config.selected_devices.contains(url) {
-                            '*'
-                        } else {
-                            ' '
-                        };
-                        println!("{marker} {url}");
+                    for (hostname, record) in boxes {
+                        let marker = if record.selected { '*' } else { ' ' };
+                        println!("{marker} {hostname}");
                     }
                 }
             }
         }
         DeviceCommand::Select { patterns } => {
+            let mut patterns = patterns
+                .into_iter()
+                .map(
+                    |pattern| match pattern.trim_matches(['[', ']']).parse::<IpAddr>() {
+                        Ok(IpAddr::V4(ip)) => parse_device(&ip.to_string()),
+                        Ok(IpAddr::V6(ip)) => parse_device(&format!("[{ip}]")),
+                        Err(_) => Ok(pattern),
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
             let config = device_store::connections()?;
+            for pattern in patterns
+                .iter_mut()
+                .filter(|pattern| !pattern.contains("://"))
+            {
+                let id = pattern.to_ascii_lowercase();
+                config.check_hostname(&id)?;
+                if let Some(record) = config.boxes.get(&id) {
+                    pattern.clone_from(&record.url);
+                }
+            }
             if patterns.is_empty() {
                 require_terminal()?;
             }
+            let known = known_devices(&config);
             let mut candidates = if patterns.is_empty() {
                 BTreeMap::new()
             } else {
-                known_devices(&config)
+                known.clone()
             };
             for pattern in patterns.iter().filter(|pattern| pattern.contains("://")) {
                 candidates.entry(parse_device(pattern)?).or_default();
@@ -124,45 +154,60 @@ pub fn run(command: DeviceCommand) -> Result<()> {
             if patterns.is_empty() || patterns.iter().any(|pattern| !pattern.contains("://")) {
                 for device in discover_devices(2, false, &patterns)? {
                     discovered.insert(device.url.clone());
-                    let metadata = candidates.entry(device.url).or_insert_with_key(|url| {
-                        config.metadata.get(url).cloned().unwrap_or_default()
-                    });
+                    let metadata = candidates
+                        .entry(device.url)
+                        .or_insert_with_key(|url| known.get(url).cloned().unwrap_or_default());
                     metadata.pn = device.pn.or(metadata.pn.take());
                     metadata.sn = device.sn.or(metadata.sn.take());
                 }
             }
             let mut selected = if patterns.is_empty() {
-                choose_devices(
-                    &candidates,
-                    &config.selected_devices,
-                    "Select devices",
-                    true,
-                )?
+                choose_devices(&candidates, &config, "Select devices", true)?
             } else {
-                resolve_patterns(&candidates, &patterns)?
+                resolve_patterns(&candidates, &config, &patterns)?
             };
             // Prefer current advertisements over saved aliases that may be stale.
             selected.sort_by_key(|url| !discovered.contains(url));
             let selected = unique_urls(&candidates, selected);
+            let targets = selected
+                .into_iter()
+                .map(|url| BoxTarget::from_url(url, &config))
+                .collect::<Result<Vec<_>>>()?;
+            check_box_ids(targets.iter().filter_map(|target| {
+                target
+                    .id
+                    .as_ref()
+                    .map(|id| Ok((id.clone(), target.url.as_str())))
+            }))?;
+            for target in &targets {
+                if let Some(id) = &target.id {
+                    config.check_target(id, &target.url)?;
+                }
+            }
+            let clients = targets
+                .iter()
+                .map(|target| DeviceClient::new(&target.url))
+                .collect::<Result<Vec<_>>>()?;
             let shared = std::env::var("TEKA_PASSWORD")
                 .ok()
                 .filter(|password| !password.is_empty());
             let mut passwords = Passwords {
                 from_env: shared.is_some(),
-                prompted: shared.is_some() || selected.len() < 2,
+                prompted: shared.is_some() || targets.len() < 2,
                 shared,
                 confirmed: false,
-                known: config.devices,
             };
             let mut attempts = passwords
                 .shared
                 .as_deref()
                 .filter(|_| passwords.from_env)
-                .map(|password| authenticate_parallel(&selected, password))
+                .map(|password| authenticate_parallel(&clients, password))
                 .unwrap_or_default()
                 .into_iter();
-            for url in &selected {
-                let label = device_label(url)?;
+            let mut authenticated = Vec::with_capacity(targets.len());
+            for (target, client) in targets.iter().zip(&clients) {
+                let url = &target.url;
+                let label = target.label()?;
                 let result = if passwords.from_env {
                     match attempts.next().unwrap() {
                         Err(error)
@@ -170,19 +215,42 @@ pub fn run(command: DeviceCommand) -> Result<()> {
                         {
                             eprintln!("teka: password rejected for {label}");
                             passwords.shared = None;
-                            authenticate(url, &mut passwords, selected.len())
+                            authenticate(
+                                client,
+                                url,
+                                &label,
+                                &config,
+                                &mut passwords,
+                                targets.len(),
+                            )
                         }
                         result => result,
                     }
                 } else {
-                    authenticate(url, &mut passwords, selected.len())
+                    authenticate(client, url, &label, &config, &mut passwords, targets.len())
                 };
                 let password = result.with_context(|| format!("authenticate {label}"))?;
-                save_connection(url, password.as_deref(), &candidates[url])?;
+                let id = match &target.id {
+                    Some(id) => id.clone(),
+                    None => reported_box_id(client)
+                        .with_context(|| format!("read box ID from {label}"))?,
+                };
+                config.check_target(&id, url)?;
+                authenticated.push(Connection {
+                    id,
+                    url,
+                    password,
+                    metadata: &candidates[url],
+                });
             }
-            device_store::set_selection(&selected)?;
-            for url in selected {
-                println!("Selected {}", device_label(&url)?);
+            check_box_ids(
+                authenticated
+                    .iter()
+                    .map(|connection| Ok((connection.id.clone(), connection.url))),
+            )?;
+            device_store::save_selection(&authenticated)?;
+            for connection in authenticated {
+                println!("Selected {}", connection.id);
             }
         }
         DeviceCommand::Forget { patterns } => {
@@ -192,13 +260,14 @@ pub fn run(command: DeviceCommand) -> Result<()> {
             }
             let candidates = known_devices(&config);
             let selected = if patterns.is_empty() {
-                choose_devices(&candidates, &BTreeSet::new(), "Forget devices", false)?
+                choose_devices(&candidates, &config, "Forget devices", false)?
             } else {
-                resolve_patterns(&candidates, &patterns)?
+                resolve_patterns(&candidates, &config, &patterns)?
             };
             for url in selected {
+                let id = config.id_for_url(&url)?.context("missing saved box ID")?;
                 device_store::forget_connection(&url)?;
-                println!("Forgot {}", device_label(&url)?);
+                println!("Forgot {id}");
             }
         }
         DeviceCommand::Status {
@@ -214,12 +283,21 @@ pub fn run(command: DeviceCommand) -> Result<()> {
                 for pattern in patterns.iter().filter(|pattern| pattern.contains("://")) {
                     candidates.entry(parse_device(pattern)?).or_default();
                 }
-                (resolve_patterns(&candidates, &patterns)?, "arguments")
+                (
+                    resolve_patterns(&candidates, &config, &patterns)?,
+                    "arguments",
+                )
             };
             for url in &targets {
                 candidates.entry(url.clone()).or_default();
             }
-            let reports = unique_urls(&candidates, targets)
+            let targets = unique_urls(&candidates, targets);
+            check_box_ids(
+                targets
+                    .iter()
+                    .map(|url| Ok((target_label(&config, url)?, url.as_str()))),
+            )?;
+            let reports = targets
                 .into_iter()
                 .map(|device| {
                     let report = status(&device).with_context(|| format!("status for {device}"))?;
@@ -227,14 +305,14 @@ pub fn run(command: DeviceCommand) -> Result<()> {
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
             if json {
-                println!("{}", json!(status_json(reports)?));
+                println!("{}", json!(status_json(&config, reports)?));
             } else {
                 println!("Device list: {source}\n");
                 for (index, (device, report)) in reports.iter().enumerate() {
                     if index != 0 {
                         println!();
                     }
-                    println!("Device: {}", device_label(device)?);
+                    println!("Device: {}", target_label(&config, device)?);
                     println!("URL: {device}");
                     for (label, key) in [("Credentials", "credentials"), ("DNS", "dns")] {
                         println!("{label}: {}", report[key].as_str().unwrap_or("none"));
@@ -255,10 +333,36 @@ pub fn run(command: DeviceCommand) -> Result<()> {
     Ok(())
 }
 
-fn status_json(reports: BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>> {
+fn reported_box_id(client: &DeviceClient) -> Result<String> {
+    let status = client.teka_status()?;
+    let hostname = status["hostname"]
+        .as_str()
+        .context("box status has no hostname")?;
+    let url = reqwest::Url::parse(&format!("http://{hostname}/"))?;
+    if !url
+        .domain()
+        .is_some_and(|domain| domain.eq_ignore_ascii_case(hostname))
+    {
+        bail!("box status has an invalid hostname");
+    }
+    let id = dns_hostname(&url)?.context("box status has no hostname")?;
+    device_store::parse_box_id(id)
+}
+
+fn target_label(config: &device_store::Config, url: &str) -> Result<String> {
+    match config.id_for_url(url)? {
+        Some(id) => Ok(id.to_owned()),
+        None => box_hostname(url),
+    }
+}
+
+fn status_json(
+    config: &device_store::Config,
+    reports: BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>> {
     let mut output = BTreeMap::new();
     for (url, mut report) in reports {
-        let hostname = device_label(&url)?;
+        let hostname = target_label(config, &url)?;
         report["url"] = json!(url);
         let reachability = report
             .as_object_mut()
@@ -275,52 +379,52 @@ fn status_json(reports: BTreeMap<String, Value>) -> Result<BTreeMap<String, Valu
 
 fn known_devices(config: &device_store::Config) -> BTreeMap<String, Metadata> {
     config
-        .devices
-        .iter()
-        .map(|url| {
-            (
-                url.clone(),
-                config.metadata.get(url).cloned().unwrap_or_default(),
-            )
-        })
+        .boxes
+        .values()
+        .map(|record| (record.url.clone(), record.metadata.clone()))
         .collect()
 }
 
-fn matches_patterns(url: &str, metadata: &Metadata, patterns: &[String]) -> bool {
+fn matches_patterns(id: Option<&str>, url: &str, metadata: &Metadata, patterns: &[String]) -> bool {
     patterns.is_empty()
         || patterns
             .iter()
-            .any(|pattern| matches_pattern(url, metadata, pattern))
+            .any(|pattern| matches_pattern(id, url, metadata, pattern))
 }
 
-fn matches_pattern(url: &str, metadata: &Metadata, pattern: &str) -> bool {
+fn matches_pattern(id: Option<&str>, url: &str, metadata: &Metadata, pattern: &str) -> bool {
     if pattern.contains("://") {
         return crate::device::canonical_url(pattern).ok().as_deref() == Some(url);
     }
     let pattern = pattern.to_lowercase();
+    let hostname = box_hostname(url).ok();
     let host = reqwest::Url::parse(url).ok();
-    let matched = [
+    let values = [
+        id,
+        hostname.as_deref(),
         host.as_ref().and_then(reqwest::Url::host_str),
         metadata.pn.as_deref(),
         metadata.sn.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|value| value.to_lowercase().contains(&pattern));
-    matched
+    ];
+    values
+        .iter()
+        .flatten()
+        .any(|value| value.to_lowercase().contains(&pattern))
 }
 
 fn resolve_patterns(
     devices: &BTreeMap<String, Metadata>,
+    config: &device_store::Config,
     patterns: &[String],
 ) -> Result<Vec<String>> {
     let mut selected = BTreeSet::new();
     for pattern in patterns {
-        let matches: Vec<_> = devices
-            .iter()
-            .filter(|(url, metadata)| matches_pattern(url, metadata, pattern))
-            .map(|(url, _)| url.clone())
-            .collect();
+        let mut matches = Vec::new();
+        for (url, metadata) in devices {
+            if matches_pattern(config.id_for_url(url)?, url, metadata, pattern) {
+                matches.push(url.clone());
+            }
+        }
         if matches.is_empty() {
             bail!("no devices match pattern {pattern:?}");
         }
@@ -345,6 +449,7 @@ fn unique_urls(devices: &BTreeMap<String, Metadata>, urls: Vec<String>) -> Vec<S
 
 fn matches_discovered(device: &DiscoveredDevice, patterns: &[String]) -> bool {
     matches_patterns(
+        None,
         &device.url,
         &Metadata {
             pn: device.pn.clone(),
@@ -398,45 +503,43 @@ fn require_terminal() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn device_label(device: &str) -> Result<String> {
-    let url = reqwest::Url::parse(device)?;
-    let hostname = short_hostname(&url)?;
-    Ok(match url.port() {
-        Some(port) => format!("{hostname}:{port}"),
-        None => hostname.to_owned(),
-    })
-}
-
 fn choose_devices(
     devices: &BTreeMap<String, Metadata>,
-    selected: &BTreeSet<String>,
+    config: &device_store::Config,
     prompt: &str,
-    deduplicate: bool,
+    selecting: bool,
 ) -> Result<Vec<String>> {
     require_terminal()?;
     if devices.is_empty() {
         bail!("no devices available; use teka box list --discover to check the network");
     }
     let mut urls = devices.keys().cloned().collect();
-    if deduplicate {
+    if selecting {
         urls = unique_urls(devices, urls);
+        check_box_ids(
+            urls.iter()
+                .map(|url| Ok((target_label(config, url)?, url.as_str()))),
+        )?;
     }
     let mut choices = urls
         .iter()
-        .map(|url| Ok((device_label(url)?, url)))
+        .map(|url| Ok((target_label(config, url)?, url)))
         .collect::<Result<Vec<_>>>()?;
     choices.sort();
-    let selected_ids: BTreeSet<_> = selected
-        .iter()
-        .filter_map(|url| {
-            devices
-                .get(url)
-                .map(|metadata| device_identity(url, metadata.sn.as_deref()))
-        })
-        .collect();
+    let mut selected_hosts = BTreeSet::new();
+    let mut selected_ids = BTreeSet::new();
+    if selecting {
+        for (id, record) in config.selected() {
+            selected_ids.insert(device_identity(&record.url, record.metadata.sn.as_deref()));
+            selected_hosts.insert(id);
+        }
+    }
     let defaults: Vec<_> = choices
         .iter()
-        .map(|(_, url)| selected_ids.contains(&device_identity(url, devices[*url].sn.as_deref())))
+        .map(|(hostname, url)| {
+            selected_hosts.contains(hostname.as_str())
+                || selected_ids.contains(&device_identity(url, devices[*url].sn.as_deref()))
+        })
         .collect();
     let indices = dialoguer::MultiSelect::new()
         .with_prompt(format!(
@@ -452,7 +555,7 @@ fn choose_devices(
         .collect())
 }
 
-fn discovery_status(devices: Vec<DiscoveredDevice>) -> Vec<Value> {
+fn discovery_status(devices: Vec<DiscoveredDevice>) -> Result<Vec<Value>> {
     // Start all lookups before waiting so the deadline is shared across devices.
     let lookups: Vec<_> = devices
         .iter()
@@ -462,14 +565,16 @@ fn discovery_status(devices: Vec<DiscoveredDevice>) -> Vec<Value> {
         .into_iter()
         .zip(lookups)
         .map(|(device, lookup)| {
+            let hostname = box_hostname(&device.url)?;
             let mut report = serde_json::Map::new();
             report.append(json!(device).as_object_mut().unwrap());
+            report.insert("hostname".into(), json!(hostname));
             let mut resolution = lookup.map_or_else(
                 || json!({"dns": "failed", "ipv4": [], "ipv6": []}),
                 |finish| finish(),
             );
             report.append(resolution.as_object_mut().unwrap());
-            Value::Object(report)
+            Ok(Value::Object(report))
         })
         .collect()
 }
@@ -481,7 +586,7 @@ fn print_discovery(devices: &[Value], color: bool) {
         ("", "", "")
     };
     for device in devices {
-        let name = device["name"].as_str().unwrap().escape_debug();
+        let name = device["hostname"].as_str().unwrap().escape_debug();
         let url = device["url"].as_str().unwrap().escape_debug();
         println!("🖥︎ {bold}{name}{reset}\n  {cyan}{url}{reset}");
         for (label, key) in [
@@ -504,7 +609,6 @@ struct Passwords {
     from_env: bool,
     prompted: bool,
     confirmed: bool,
-    known: BTreeSet<String>,
 }
 
 fn prompt_password(prompt: &str) -> Result<String> {
@@ -514,8 +618,7 @@ fn prompt_password(prompt: &str) -> Result<String> {
     Ok(rpassword::prompt_password(prompt)?)
 }
 
-fn confirm_password(device: &str, password: &str) -> Result<()> {
-    let label = device_label(device)?;
+fn confirm_password(label: &str, password: &str) -> Result<()> {
     if password != prompt_password(&format!("? Confirm password for {label}: "))? {
         bail!("passwords do not match for {label}");
     }
@@ -529,13 +632,12 @@ fn password_rejected(error: &anyhow::Error) -> bool {
         .is_some_and(|status| matches!(status.as_u16(), 401 | 403))
 }
 
-fn authenticate_parallel(devices: &[String], password: &str) -> Vec<Result<Option<String>>> {
+fn authenticate_parallel(clients: &[DeviceClient], password: &str) -> Vec<Result<Option<String>>> {
     std::thread::scope(|scope| {
-        let workers: Vec<_> = devices
+        let workers: Vec<_> = clients
             .iter()
-            .map(|device| {
+            .map(|client| {
                 scope.spawn(move || {
-                    let client = DeviceClient::new(device)?;
                     let status = client.get_json("api/v1/auth/status")?;
                     if status["auth_disabled"] == true {
                         return Ok(None);
@@ -556,9 +658,14 @@ fn authenticate_parallel(devices: &[String], password: &str) -> Vec<Result<Optio
     })
 }
 
-fn authenticate(device: &str, passwords: &mut Passwords, count: usize) -> Result<Option<String>> {
-    let label = device_label(device)?;
-    let client = DeviceClient::new(device)?;
+fn authenticate(
+    client: &DeviceClient,
+    device: &str,
+    label: &str,
+    config: &device_store::Config,
+    passwords: &mut Passwords,
+    count: usize,
+) -> Result<Option<String>> {
     let status = client.get_json("api/v1/auth/status")?;
     if status["auth_disabled"] == true {
         return Ok(None);
@@ -567,15 +674,16 @@ fn authenticate(device: &str, passwords: &mut Passwords, count: usize) -> Result
     if !setup && status["enforcement"] != true {
         bail!("device auth status does not allow login or setup");
     }
-    if !setup && !passwords.from_env && passwords.known.contains(device) {
-        if let Some(password) =
-            device_store::get(device).with_context(|| format!("read saved password for {label}"))?
+    if !setup && !passwords.from_env {
+        if let Some(saved) = config
+            .password(device)
+            .with_context(|| format!("read saved password for {label}"))?
         {
-            match client.authenticate_password(&status, &password) {
-                Ok(()) => return Ok(None),
+            match client.authenticate_password(&status, &saved.password) {
+                Ok(()) => return Ok(saved.legacy.then_some(saved.password)),
                 Err(error) if password_rejected(&error) => {
                     eprintln!("teka: saved password rejected for {label}");
-                    return authenticate_prompt(&client, &status, device).map(Some);
+                    return authenticate_prompt(client, &status, label).map(Some);
                 }
                 Err(error) => return Err(error),
             }
@@ -590,7 +698,7 @@ fn authenticate(device: &str, passwords: &mut Passwords, count: usize) -> Result
     }
     if let Some(password) = passwords.shared.as_deref() {
         if setup && !passwords.from_env && !passwords.confirmed {
-            confirm_password(device, password)?;
+            confirm_password(label, password)?;
             passwords.confirmed = true;
         }
         match client.authenticate_password(&status, password) {
@@ -601,14 +709,13 @@ fn authenticate(device: &str, passwords: &mut Passwords, count: usize) -> Result
             Err(error) => return Err(error),
         }
     }
-    authenticate_prompt(&client, &status, device).map(Some)
+    authenticate_prompt(client, &status, label).map(Some)
 }
 
-fn authenticate_prompt(client: &DeviceClient, status: &Value, device: &str) -> Result<String> {
-    let label = device_label(device)?;
+fn authenticate_prompt(client: &DeviceClient, status: &Value, label: &str) -> Result<String> {
     let password = prompt_password(&format!("? Password for {label}: "))?;
     if status["needs_setup"] == true {
-        confirm_password(device, &password)?;
+        confirm_password(label, &password)?;
     }
     client.authenticate_password(status, &password)?;
     Ok(password)
@@ -698,7 +805,7 @@ fn status(device: &str) -> Result<Value> {
     let mut report = json!({"credentials": "none",
         "reachability": "unknown", "auth": "unverified",
         "dns": "not_checked", "ipv4": [], "ipv6": []});
-    let (password, credential_source) = credentials(device)?;
+    let (password, credential_source) = lookup_credentials(device)?;
     report["credentials"] = json!(credential_source);
     let client = DeviceClient::new(device)?;
     let lookup = system_resolution(device)?;
@@ -719,13 +826,16 @@ fn status(device: &str) -> Result<Value> {
     {
         if auth["auth_disabled"] == true {
             report["auth"] = json!("disabled");
-        } else if let Some(password) = password {
+        } else if let Some(saved) = password {
             // Status never changes an unconfigured device's password.
             if auth["needs_setup"] != true && auth["enforcement"] == true {
-                if client.authenticate_password(&auth, &password).is_ok() {
+                if client.authenticate_password(&auth, &saved.password).is_ok() {
                     report["auth"] = json!("ok");
                     if client.logout().is_err() {
                         eprintln!("teka: could not log out status session for {device}");
+                    }
+                    if saved.legacy {
+                        device_store::migrate_password(device, &saved.password)?;
                     }
                 } else {
                     report["auth"] = json!("failed");
@@ -764,13 +874,13 @@ mod tests {
                 json!({"auth": "ok", "reachability": "reachable"}),
             ),
         ]);
-        let output = status_json(reports).unwrap();
+        let output = status_json(&device_store::Config::default(), reports).unwrap();
         assert_eq!(
             output["teka-one"],
             json!({"auth": "ok", "url": "http://teka-one.local/", "reachable": true})
         );
         assert_eq!(
-            output["teka-two:8443"]["url"],
+            output["teka-two"]["url"],
             "https://teka-two.example.com:8443/base/"
         );
         assert_eq!(output["192.0.2.1"]["url"], "http://192.0.2.1/");
@@ -793,23 +903,23 @@ mod tests {
                 json!({"reachability": "reachable"}),
             ),
         ]);
-        assert!(status_json(reports)
+        assert!(status_json(&device_store::Config::default(), reports)
             .unwrap_err()
             .to_string()
             .contains("multiple device URLs share JSON key"));
     }
 
     #[test]
-    fn device_labels_omit_domains_and_keep_nondefault_ports() {
+    fn device_labels_omit_domains_and_ports() {
         for (url, expected) in [
             ("http://teka-123.local/", "teka-123"),
-            ("https://teka-123.sfo.example:8443/base/", "teka-123:8443"),
+            ("https://teka-123.sfo.example:8443/base/", "teka-123"),
             ("http://teka-123:80/", "teka-123"),
             ("http://teka-123/", "teka-123"),
-            ("http://192.0.2.1:8080/", "192.0.2.1:8080"),
+            ("http://192.0.2.1:8080/", "192.0.2.1"),
             ("http://[fd00::1]/", "[fd00::1]"),
         ] {
-            assert_eq!(device_label(url).unwrap(), expected);
+            assert_eq!(box_hostname(url).unwrap(), expected);
         }
     }
 
@@ -847,8 +957,12 @@ mod tests {
                 )
             })
             .collect();
-        let matched =
-            resolve_patterns(&candidates, &["gtw-onx.local".into(), "gtw-onx.sfo".into()]).unwrap();
+        let matched = resolve_patterns(
+            &candidates,
+            &device_store::Config::default(),
+            &["gtw-onx.local".into(), "gtw-onx.sfo".into()],
+        )
+        .unwrap();
         assert_eq!(matched.len(), 2);
         assert_eq!(unique_urls(&candidates, matched).len(), 1);
         assert_eq!(
@@ -907,19 +1021,28 @@ mod tests {
             assert_eq!(
                 devices
                     .iter()
-                    .filter(|(url, metadata)| matches_pattern(url, metadata, pattern))
+                    .filter(|(url, metadata)| matches_pattern(None, url, metadata, pattern))
                     .count(),
                 count,
                 "{pattern:?}"
             );
         }
         assert_eq!(
-            resolve_patterns(&devices, &["box".into(), "1234".into(), "other".into()])
-                .unwrap()
-                .len(),
+            resolve_patterns(
+                &devices,
+                &device_store::Config::default(),
+                &["box".into(), "1234".into(), "other".into()]
+            )
+            .unwrap()
+            .len(),
             2
         );
-        assert!(resolve_patterns(&devices, &["box".into(), "missing".into()]).is_err());
+        assert!(resolve_patterns(
+            &devices,
+            &device_store::Config::default(),
+            &["box".into(), "missing".into()]
+        )
+        .is_err());
     }
 
     #[test]

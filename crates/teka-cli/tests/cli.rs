@@ -180,7 +180,6 @@ fn cli(dir: &Path) -> Command {
     c.env_remove("TEKA_HOST")
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env_remove("TEKA_BOX")
-        .env_remove("TEKA_DEVICE")
         .env_remove("TEKA_PASSWORD")
         .env_remove("TEKA_APPS_FLAKE_ROOT")
         .env("TEKA_POST_DEPLOY_SEC", "0")
@@ -1327,16 +1326,23 @@ fn box_resolution_precedence_and_cardinality() {
             Some("invalid?old"),
             vec!["http://env.local/"],
         ),
-        (
-            "",
-            None,
-            Some("old-env.local"),
-            vec!["http://old-env.local/"],
-        ),
+        ("", None, Some("old-env.local"), vec!["http://saved.local/"]),
         ("--box SAVED", None, None, vec!["http://saved.local/"]),
+        ("--box saved.local", None, None, vec!["http://saved.local/"]),
+        (
+            "--box https://saved.example:8443/base",
+            None,
+            None,
+            vec!["https://saved.example:8443/base/"],
+        ),
+        (
+            "--box 2001:db8::1",
+            None,
+            None,
+            vec!["http://[2001:db8::1]/"],
+        ),
         ("--device saved", None, None, vec!["http://saved.local/"]),
         ("", Some("saved"), None, vec!["http://saved.local/"]),
-        ("", None, Some("saved"), vec!["http://saved.local/"]),
         ("", None, None, vec!["http://saved.local/"]),
     ] {
         check(flags, primary, legacy, Some(expected));
@@ -1356,7 +1362,7 @@ fn box_resolution_precedence_and_cardinality() {
         Some(vec!["http://one.local/", "http://two.local/"]),
     );
     fs::write(&config, "{}").unwrap();
-    check("", None, None, Some(vec![]));
+    check("", None, Some("old-env.local"), Some(vec![]));
 }
 
 #[test]
@@ -1371,7 +1377,7 @@ fn box_flags_hide_compatibility_inputs() {
         let out = cli(d.path()).args(args).output().unwrap();
         success(&out);
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("--box"));
+        assert!(text.contains("--box <ID_OR_URL>"));
         assert!(!text.contains("--device"));
         assert!(!text.contains("TEKA_DEVICE"));
     }
@@ -1423,36 +1429,261 @@ fn device_list_retains_connections_without_credentials() {
     fs::write(&config, r#"{"selected_devices":["ZULU.local:80"]}"#).unwrap();
     let out = list();
     success(&out);
-    assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
-        "* http://zulu.local/\n"
-    );
-    let (url, server) = serve(vec![("200 OK", r#"{"auth_disabled":true}"#); 2]);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "* zulu\n");
+    let (url, server) = serve(vec![
+        ("200 OK", r#"{"auth_disabled":true}"#),
+        ("200 OK", r#"{"hostname":"localhost"}"#),
+        ("200 OK", r#"{"auth_disabled":true}"#),
+    ]);
     for _ in 0..2 {
         success(
             &cli(d.path())
-                .args(["box", "select", &url])
+                .args(["box", "select", &format!("{url}/base")])
                 .output()
                 .unwrap(),
         );
     }
     server.join().unwrap();
-    let url = canonical_url(&url).unwrap();
+    let url = format!("{url}/base/");
     let out = list();
     success(&out);
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        format!("* {url}\n  http://zulu.local/\n")
+        "* localhost\n  zulu\n"
     );
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    assert_eq!(
-        saved["devices"],
-        serde_json::json!([url, "http://zulu.local/"])
-    );
-    fs::write(&config, r#"{"devices":["http://user:secret@box"]}"#).unwrap();
+    assert_eq!(saved["boxes"]["localhost"]["url"], url);
+    assert_eq!(saved["boxes"]["localhost"]["selected"], true);
+    assert_eq!(saved["boxes"]["zulu"]["url"], "http://zulu.local/");
+    assert_eq!(saved["boxes"]["zulu"]["selected"], false);
+    assert!(saved.get("devices").is_none());
+    assert!(saved.get("selected_devices").is_none());
+
+    fs::write(
+        &config,
+        r#"{"devices":["http://user:secret@box", "ok.local"]}"#,
+    )
+    .unwrap();
     let out = list();
+    success(&out);
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "  ok\n");
+    let warning = String::from_utf8(out.stderr).unwrap();
+    assert!(warning.contains("invalid devices entry"));
+    assert!(!warning.contains("secret"));
+}
+
+#[test]
+fn box_select_prefers_an_exact_saved_id_and_skips_discovery() {
+    let d = TempDir::new().unwrap();
+    let (url, server) = serve(vec![("200 OK", r#"{"auth_disabled":true}"#)]);
+    let endpoint = format!("{url}/base/");
+    let config = d.path().join("config/teka/config.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let initial = serde_json::json!({"boxes": {
+        "teka-1234": {"url": endpoint},
+        "teka-12345": {"url": "http://127.0.0.1:1/", "selected": true}
+    }});
+    fs::write(&config, initial.to_string()).unwrap();
+
+    let out = cli(d.path())
+        .args(["box", "select", "TEKA-1234"])
+        .output()
+        .unwrap();
+    success(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Selected teka-1234\n");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("Discovering"));
+    assert_eq!(
+        server.join().unwrap()[0].line,
+        "GET /base/api/v1/auth/status HTTP/1.1"
+    );
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(saved["boxes"]["teka-1234"]["selected"], true);
+    assert_eq!(saved["boxes"]["teka-12345"]["selected"], false);
+}
+
+#[test]
+fn explicit_ip_endpoint_keeps_its_box_id_in_status_and_deploy() {
+    let d = TempDir::new().unwrap();
+    apps_flake(d.path());
+    let mut replies = vec![
+        ("200 OK", r#"{"auth_disabled":true}"#),
+        ("200 OK", r#"{"hostname":"Teka-Offline-Box.local"}"#),
+    ];
+    replies.extend([("200 OK", r#"{"auth_disabled":true}"#); 4]);
+    replies.extend([
+        ("200 OK", r#"{"architecture":"amd64"}"#),
+        ("200 OK", r#"{"success":true,"app_id":"app"}"#),
+        ("200 OK", "healthy"),
+    ]);
+    let (url, server) = serve(replies);
+    let endpoint = format!("{url}/base/");
+    let id = "teka-offline-box";
+
+    let out = cli(d.path())
+        .args(["box", "select", &endpoint])
+        .output()
+        .unwrap();
+    success(&out);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Selected teka-offline-box\n"
+    );
+    let out = cli(d.path())
+        .args(["box", "list", id, "--json"])
+        .output()
+        .unwrap();
+    success(&out);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed[0]["hostname"], id);
+    assert_eq!(listed[0]["url"], endpoint);
+    assert_eq!(listed[0]["selected"], true);
+
+    for args in [vec!["--box", id], vec!["--box", &endpoint], vec![id]] {
+        let out = cli(d.path())
+            .args(["box", "status", "--json"])
+            .args(args)
+            .env("TEKA_PASSWORD", "unused")
+            .output()
+            .unwrap();
+        success(&out);
+        let reports: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reports[id]["url"], endpoint);
+        assert_eq!(reports[id]["auth"], "disabled");
+    }
+
+    let out = cli(d.path())
+        .args(["app", "deploy", "app"])
+        .output()
+        .unwrap();
+    success(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("teka-offline-box: deploy succeeded"));
+    let requests = server.join().unwrap();
+    assert_eq!(
+        requests[1].line,
+        "GET /base/api/v1/app/teka/status HTTP/1.1"
+    );
+    assert!(requests
+        .iter()
+        .all(|request| request.line.contains(" /base/api/")));
+}
+
+#[test]
+fn new_ip_selection_reads_the_hostname_after_login() {
+    let d = TempDir::new().unwrap();
+    let (url, server) = serve(vec![
+        ("200 OK", r#"{"enforcement":true}"#),
+        ("200 OK", "{}"),
+        ("200 OK", r#"{"hostname":"127.0.0.1"}"#),
+    ]);
+    let out = cli(d.path())
+        .env("TEKA_PASSWORD", "test-password")
+        .args(["box", "select", &url])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("configuration"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("box status has an invalid hostname"),
+        "{stderr}"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests[1].line, "POST /api/v1/auth/login HTTP/1.1");
+    assert_eq!(requests[2].line, "GET /api/v1/app/teka/status HTTP/1.1");
+    assert!(requests[2]
+        .headers
+        .to_ascii_lowercase()
+        .contains("cookie: session=test"));
+    assert!(!d.path().join("config/teka/config.json").exists());
+}
+
+#[test]
+fn box_config_edits_preserve_unknown_fields_and_bad_records() {
+    let d = TempDir::new().unwrap();
+    let config = d.path().join("config/teka/config.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let initial = serde_json::json!({
+        "unknown": {"future": true},
+        "boxes": {
+            "alpha": {"url": "https://alpha.example:8443/base", "future": [1, 2]},
+            "broken": {"url": 0, "future": "keep"},
+            "192.0.2.8": {"url": "http://192.0.2.8/", "selected": true}
+        },
+        "devices": ["legacy.local", "192.0.2.7", 42],
+        "metadata": {"legacy.local": {"pn": "OS1", "future": 1}}
+    });
+    fs::write(&config, initial.to_string()).unwrap();
+
+    let (url, server) = serve(vec![("200 OK", r#"{"auth_disabled":true}"#)]);
+    let url = url.replace("127.0.0.1", "localhost");
+    success(
+        &cli(d.path())
+            .args(["box", "select", &url])
+            .output()
+            .unwrap(),
+    );
+    server.join().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(saved["unknown"], initial["unknown"]);
+    assert_eq!(saved["boxes"]["alpha"], initial["boxes"]["alpha"]);
+    assert_eq!(saved["boxes"]["broken"], initial["boxes"]["broken"]);
+    assert_eq!(saved["boxes"]["192.0.2.8"], initial["boxes"]["192.0.2.8"]);
+    assert_eq!(saved["boxes"]["legacy"]["pn"], "OS1");
+    assert_eq!(saved["devices"], serde_json::json!(["192.0.2.7", 42]));
+    assert_eq!(saved["metadata"], initial["metadata"]);
+
+    let out = cli(d.path())
+        .args(["box", "list", "--json"])
+        .output()
+        .unwrap();
+    success(&out);
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        listed,
+        serde_json::json!([
+            {"hostname":"alpha", "url":"https://alpha.example:8443/base/", "selected":false, "pn":null, "sn":null},
+            {"hostname":"legacy", "url":"http://legacy.local/", "selected":false, "pn":"OS1", "sn":null},
+            {"hostname":"localhost", "url":canonical_url(&url).unwrap(), "selected":true, "pn":null, "sn":null}
+        ])
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid box record"));
+}
+
+#[test]
+fn box_hostname_collisions_require_a_specific_endpoint() {
+    let d = TempDir::new().unwrap();
+    let first = "http://box.local/";
+    let second = "https://box.example:8443/base/";
+    for args in [
+        vec!["box", "select", first, second],
+        vec!["box", "status", first, second],
+        vec!["app", "deploy", "--box", first, "--box", second, "app"],
+    ] {
+        let out = cli(d.path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{:?}", out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("hostname"));
+        assert!(stderr.contains(first));
+        assert!(stderr.contains(second));
+    }
+
+    let config = d.path().join("config/teka/config.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        serde_json::json!({"devices":[first, second, "other.local"]}).to_string(),
+    )
+    .unwrap();
+    let out = cli(d.path()).args(["box", "list"]).output().unwrap();
+    success(&out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "  other\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(first) && stderr.contains(second));
+    let out = cli(d.path())
+        .args(["box", "status", "--box", "box"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("conflicting endpoints"));
 }
 
 #[test]
@@ -1498,18 +1729,25 @@ fn selected_devices_are_default_deployment_targets() {
                 .expect("authenticate both devices concurrently");
         }
     });
+    let first = first.replace("127.0.0.1", "localhost");
+    let proxy = second;
+    let second = "http://other.test";
+    let command = || {
+        let mut command = cli(d.path());
+        command
+            .env("http_proxy", &proxy)
+            .env("no_proxy", "localhost");
+        command
+    };
     success(
-        &cli(d.path())
+        &command()
             .env("TEKA_BOX", "ignored.local")
             .env("TEKA_PASSWORD", "shared-password")
-            .args(["box", "select", &first, &second, &first])
+            .args(["box", "select", &first, second, &first])
             .output()
             .unwrap(),
     );
-    let out = cli(d.path())
-        .args(["box", "list", "--json"])
-        .output()
-        .unwrap();
+    let out = command().args(["box", "list", "--json"]).output().unwrap();
     success(&out);
     let devices: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(devices.as_array().unwrap().len(), 2);
@@ -1518,12 +1756,12 @@ fn selected_devices_are_default_deployment_targets() {
         .unwrap()
         .iter()
         .all(|device| device["selected"] == true));
-    let out = cli(d.path()).args(["system", "status"]).output().unwrap();
+    let out = command().args(["system", "status"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("specify --box"));
     let config = d.path().join("config/teka/config.json");
     let before = fs::read(&config).unwrap();
-    let out = cli(d.path())
+    let out = command()
         .env("TEKA_PASSWORD", "status-password")
         .args(["box", "status", "--json"])
         .output()
@@ -1536,22 +1774,16 @@ fn selected_devices_are_default_deployment_targets() {
         .unwrap()
         .values()
         .all(|report| report["auth"] == "disabled" && report.get("source").is_none()));
-    assert_eq!(reports[&first[7..]]["url"], canonical_url(&first).unwrap());
-    assert_eq!(
-        reports[&second[7..]]["url"],
-        canonical_url(&second).unwrap()
-    );
+    assert_eq!(reports["localhost"]["url"], canonical_url(&first).unwrap());
+    assert_eq!(reports["other"]["url"], canonical_url(second).unwrap());
     assert_eq!(fs::read(config).unwrap(), before);
-    success(
-        &cli(d.path())
-            .args(["app", "deploy", "app"])
-            .output()
-            .unwrap(),
-    );
+    success(&command().args(["app", "deploy", "app"]).output().unwrap());
     for server in [first_server, second_server] {
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 6);
-        assert!(requests[4].line.starts_with("POST /api/v1/manager/install"));
+        assert!(requests[4]
+            .line
+            .ends_with("/api/v1/manager/install?profile=trusted HTTP/1.1"));
     }
 }
 
@@ -1565,7 +1797,7 @@ fn empty_environment_password_prompts_without_attempting_login() {
             "box",
             "select",
             &format!("{url}/one"),
-            &format!("{url}/two"),
+            "http://other.test/two",
         ])
         .output()
         .unwrap();
@@ -1597,7 +1829,7 @@ fn environment_password_failures_do_not_prompt_or_expose_response_bodies() {
             .unwrap();
         assert_eq!(out.status.code(), Some(1));
         let error = String::from_utf8_lossy(&out.stderr);
-        assert!(error.contains(reqwest::Url::parse(&url).unwrap().authority()));
+        assert!(error.contains("authenticate 127.0.0.1"));
         assert!(!error.contains("http://"));
         assert!(error.contains(&status[..3]));
         assert!(!error.contains("prompt"));
@@ -1612,14 +1844,16 @@ fn failed_batch_selection_preserves_previous_targets() {
     let d = TempDir::new().unwrap();
     let config = d.path().join("config/teka/config.json");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(
-        &config,
-        r#"{"selected_devices":["http://previous.local/"]}"#,
-    )
-    .unwrap();
-    let (url, server) = serve(vec![("200 OK", r#"{"auth_disabled":true}"#)]);
+    let previous = r#"{"selected_devices":["http://localhost:1/"]}"#;
+    fs::write(&config, previous).unwrap();
+    let (url, server) = serve(vec![
+        ("200 OK", r#"{"auth_disabled":true}"#),
+        ("200 OK", r#"{"hostname":"localhost"}"#),
+    ]);
     let out = cli(d.path())
-        .args(["box", "select", &url, "http://localhost:1"])
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("no_proxy", "127.0.0.1")
+        .args(["box", "select", &url, "http://other.test"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -1630,15 +1864,10 @@ fn failed_batch_selection_preserves_previous_targets() {
         .unwrap();
     success(&out);
     let devices: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(devices.as_array().unwrap().len(), 2);
-    let selected: Vec<_> = devices
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|device| device["selected"] == true)
-        .collect();
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0]["url"], "http://previous.local/");
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["url"], "http://localhost:1/");
+    assert_eq!(devices[0]["selected"], true);
+    assert_eq!(fs::read_to_string(config).unwrap(), previous);
 }
 
 #[test]
@@ -1670,9 +1899,15 @@ fn known_device_patterns_work_offline_and_forget_preflights_all_patterns() {
 fn device_status_matches_multiple_known_devices_and_serial_aliases() {
     let d = TempDir::new().unwrap();
     let (url, server) = serve(vec![("200 OK", r#"{"auth_disabled":true}"#); 4]);
-    let one = format!("{url}/one/");
-    let alias = format!("{url}/alias/");
-    let two = format!("{}/two/", url.replace("127.0.0.1", "localhost"));
+    let local = url.replace("127.0.0.1", "localhost");
+    let one = format!("{local}/one/");
+    let alias = format!("{local}/alias/");
+    let two = "http://other.test/two/";
+    let command = || {
+        let mut command = cli(d.path());
+        command.env("http_proxy", &url).env("no_proxy", "localhost");
+        command
+    };
     let metadata = BTreeMap::from([
         (
             one.clone(),
@@ -1683,7 +1918,7 @@ fn device_status_matches_multiple_known_devices_and_serial_aliases() {
             serde_json::json!({"pn":"GTW-ONX2","sn":"SN-A"}),
         ),
         (
-            two.clone(),
+            two.to_owned(),
             serde_json::json!({"pn":"GTW-ONA2","sn":"SN-B"}),
         ),
     ]);
@@ -1691,7 +1926,7 @@ fn device_status_matches_multiple_known_devices_and_serial_aliases() {
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     let contents = serde_json::json!({"devices":[one,alias,two],"metadata":metadata}).to_string();
     fs::write(&config, &contents).unwrap();
-    let out = cli(d.path())
+    let out = command()
         .env("TEKA_PASSWORD", "unused")
         .env("TEKA_BOX", "invalid?environment")
         .args(["box", "status", "sn-a", "GTW-ONA", "--json"])
@@ -1703,12 +1938,9 @@ fn device_status_matches_multiple_known_devices_and_serial_aliases() {
     assert!(reports.values().all(|report| report["auth"] == "disabled"
         && report.get("source").is_none()
         && report.get("device").is_none()));
-    assert_eq!(reports[&url[7..]]["url"], alias);
-    assert_eq!(
-        reports[&url[7..].replace("127.0.0.1", "localhost")]["url"],
-        two
-    );
-    let out = cli(d.path())
+    assert_eq!(reports["localhost"]["url"], alias);
+    assert_eq!(reports["other"]["url"], two);
+    let out = command()
         .env("TEKA_PASSWORD", "unused")
         .args(["box", "status", "gtw-on"])
         .output()
@@ -1719,7 +1951,7 @@ fn device_status_matches_multiple_known_devices_and_serial_aliases() {
     assert!(!text.contains("Source: "));
     assert_eq!(text.matches("\n\nDevice: ").count(), 2);
     assert_eq!(server.join().unwrap().len(), 4);
-    let out = cli(d.path())
+    let out = command()
         .args(["box", "status", "sn-a", "missing"])
         .output()
         .unwrap();
@@ -1732,6 +1964,7 @@ fn device_status_matches_multiple_known_devices_and_serial_aliases() {
 fn box_status_identifies_the_selection_source() {
     let d = TempDir::new().unwrap();
     let (url, server) = serve(vec![("200 OK", r#"{"auth_disabled":true}"#); 5]);
+    let url = url.replace("127.0.0.1", "localhost");
     let config = d.path().join("config/teka/config.json");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(
@@ -1758,7 +1991,12 @@ fn box_status_identifies_the_selection_source() {
             Some("ignored.local"),
             "TEKA_BOX",
         ),
-        (vec![], None, Some(url.as_str()), "TEKA_DEVICE"),
+        (
+            vec![],
+            None,
+            Some("ignored.local"),
+            "saved selection (teka box select)",
+        ),
         (vec![], None, None, "saved selection (teka box select)"),
     ] {
         let mut command = cli(d.path());
@@ -1777,8 +2015,7 @@ fn box_status_identifies_the_selection_source() {
         assert!(String::from_utf8_lossy(&out.stdout)
             .contains("\nCredentials: env\nDNS: ok\nReachable: true\nAuth: disabled\nIPv4: "));
         assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!(
-            "Device list: {source}\n\nDevice: {}\nURL: {url}/\n",
-            &url[7..]
+            "Device list: {source}\n\nDevice: localhost\nURL: {url}/\n"
         )));
     }
     assert_eq!(server.join().unwrap().len(), 5);
@@ -1808,7 +2045,7 @@ fn device_status_json_is_keyed_by_hostname() {
         let reports: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reports.len(), 1);
-        let report = &reports[&url[7..]];
+        let report = &reports["127.0.0.1"];
         assert_eq!(report["url"], canonical_url(&url).unwrap());
         assert!(report.get("device").is_none());
         assert!(report.get("source").is_none());
@@ -1820,8 +2057,7 @@ fn device_status_json_is_keyed_by_hostname() {
         .unwrap();
     success(&out);
     assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!(
-        "Device list: arguments\n\nDevice: {}\nURL: {url}/\n",
-        &url[7..]
+        "Device list: arguments\n\nDevice: 127.0.0.1\nURL: {url}/\n"
     )));
     assert_eq!(server.join().unwrap().len(), 3);
     assert!(!d.path().join("config/teka/config.json").exists());
@@ -1852,7 +2088,7 @@ fn device_status_logs_out_and_never_sets_up() {
         let mut reports: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reports.len(), 1);
-        let mut report = reports.remove(&url[7..]).unwrap();
+        let mut report = reports.remove("127.0.0.1").unwrap();
         let reverse = report["ipv4"][0].get_mut("reverse").unwrap();
         assert!(reverse.is_null() || reverse.is_string());
         *reverse = serde_json::Value::Null;
@@ -1967,6 +2203,7 @@ fn deploy_builds_unique_architectures_once_and_preserves_standalone_build() {
                 .expect("arm install must start before x86 install finishes");
         }
     });
+    let x86_url = x86_url.replace("127.0.0.1", "localhost");
     let out = cli(d.path())
         .args([
             "app",
@@ -2043,6 +2280,7 @@ fn deploy_reuses_one_build_for_same_architecture_hosts() {
         ("200 OK", r#"{"success":true,"app_id":"app"}"#),
         ("200 OK", "healthy"),
     ]);
+    let second_url = second_url.replace("127.0.0.1", "localhost");
     let out = cli(d.path())
         .env("TEKA_PASSWORD", "secret")
         .args([
@@ -2084,6 +2322,7 @@ fn deploy_rejects_a_package_for_the_wrong_architecture_on_any_box() {
         ("200 OK", r#"{"auth_disabled":true}"#),
         ("200 OK", r#"{"architecture":"x86_64"}"#),
     ]);
+    let x86_url = x86_url.replace("127.0.0.1", "localhost");
     let out = cli(d.path())
         .args(["app", "deploy", "--box", &arm_url, "--box", &x86_url])
         .arg(package)
@@ -2261,6 +2500,7 @@ fn deploy_preflight_blocks_device_mutation() {
         ("200 OK", r#"{"architecture":"x86_64"}"#),
         ("200 OK", "{}"),
     ]);
+    let x86_url = x86_url.replace("127.0.0.1", "localhost");
     let out = cli(d.path())
         .args([
             "app", "deploy", "--remove", "--box", &arm_url, "--box", &x86_url, "app",
@@ -2298,6 +2538,7 @@ fn deploy_collects_failures_after_other_hosts_finish() {
         ("200 OK", r#"{"architecture":"aarch64"}"#),
         ("500 Internal Server Error", "install failed"),
     ]);
+    let bad_url = bad_url.replace("127.0.0.1", "localhost");
     let out = cli(d.path())
         .args([
             "app", "deploy", "--box", &good_url, "--box", &bad_url, "app",
@@ -2306,20 +2547,8 @@ fn deploy_collects_failures_after_other_hosts_finish() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains(&format!(
-            "{}: deploy succeeded",
-            good_url.trim_start_matches("http://")
-        )),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&format!(
-            "{}: device HTTP 500",
-            bad_url.trim_start_matches("http://")
-        )),
-        "{stderr}"
-    );
+    assert!(stderr.contains("127.0.0.1: deploy succeeded"), "{stderr}");
+    assert!(stderr.contains("localhost: device HTTP 500"), "{stderr}");
     assert!(
         !stderr.contains(&good_url) && !stderr.contains(&bad_url),
         "{stderr}"
@@ -2624,6 +2853,7 @@ fn system_status_prints_json_and_update_streams() {
     let image = os_package(d.path(), "update.tpk", Architecture::X86_64);
     let (url, server) = serve(vec![
         ("200 OK", r#"{"auth_disabled":true}"#),
+        ("200 OK", r#"{"hostname":"localhost"}"#),
         ("200 OK", r#"{"auth_disabled":true}"#),
         ("200 OK", r#"{"version":"1.0","ok":true}"#),
         ("200 OK", r#"{"auth_disabled":true}"#),
@@ -2658,7 +2888,7 @@ fn system_status_prints_json_and_update_streams() {
         .output()
         .unwrap();
     success(&out);
-    let requests = &server.join().unwrap()[1..];
+    let requests = &server.join().unwrap()[2..];
     assert_eq!(requests[1].line, "GET /api/v1/app/teka/status HTTP/1.1");
     assert_eq!(
         requests[3].line,
@@ -2941,19 +3171,28 @@ fn system_requires_host() {
     assert_eq!(out.status.code(), Some(2));
     let config = d.path().join("config/teka/config.json");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
-    for contents in [
-        "{",
-        r#"{"password":"secret"}"#,
-        r#"{"selected_devices":["box?token=secret"]}"#,
-    ] {
-        fs::write(&config, contents).unwrap();
-        let out = system_cli(d.path())
-            .args(["system", "status", "--box", "box"])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("configuration"));
-    }
+    fs::write(&config, "{").unwrap();
+    let out = system_cli(d.path())
+        .args(["system", "status", "--box", "box"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid configuration"));
+
+    fs::write(
+        &config,
+        r#"{"future_field":true,"selected_devices":["box?token=secret"]}"#,
+    )
+    .unwrap();
+    let out = system_cli(d.path())
+        .args(["system", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("invalid selected_devices entry"));
+    assert!(stderr.contains("need --box"));
+    assert!(!stderr.contains("secret"));
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

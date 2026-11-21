@@ -1,24 +1,23 @@
 #![forbid(unsafe_code)]
 
-use anyhow::{anyhow, Context, Result};
-#[cfg(target_os = "linux")]
-use anyhow::{bail, ensure};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 #[cfg(target_os = "linux")]
 use secret_service::{
     blocking::{Collection, Item, SecretService},
     EncryptionType,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File, OpenOptions},
     io::Write,
     path::PathBuf,
 };
 
-use crate::device::canonical_url;
+use crate::device::{canonical_url, dns_hostname};
 
 #[cfg(target_os = "macos")]
 use security_framework::{
@@ -36,15 +35,283 @@ pub(crate) struct Metadata {
     pub sn: Option<String>,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize, Serialize)]
+pub(crate) struct KnownBox {
+    pub url: String,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(flatten)]
+    pub metadata: Metadata,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    legacy_urls: BTreeSet<String>,
+}
+
+#[derive(Default)]
 pub(crate) struct Config {
-    #[serde(default)]
-    pub devices: BTreeSet<String>,
-    #[serde(default)]
-    pub selected_devices: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, Metadata>,
+    pub boxes: BTreeMap<String, KnownBox>,
+    conflicts: BTreeMap<String, Vec<String>>,
+    raw: Map<String, Value>,
+}
+
+impl Config {
+    fn parse(mut raw: Map<String, Value>) -> Result<Self> {
+        let mut boxes = BTreeMap::new();
+        if let Some(records) = raw.get("boxes") {
+            if let Some(records) = records.as_object() {
+                for (hostname, record) in records {
+                    match parse_box(hostname, record) {
+                        Ok(record) => {
+                            boxes.insert(hostname.clone(), record);
+                        }
+                        Err(_) => eprintln!("teka: ignoring invalid box record in configuration"),
+                    }
+                }
+            } else {
+                eprintln!("teka: ignoring invalid boxes map in configuration");
+            }
+        }
+        let mut conflicts = BTreeMap::new();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (url, selected) in legacy_inventory(&raw) {
+            let Some(hostname) = endpoint_hostname(&url)? else {
+                eprintln!("teka: ignoring IP-only box in configuration; re-select it by hostname");
+                continue;
+            };
+            let metadata = legacy_metadata(&raw, &url);
+            groups
+                .entry(hostname)
+                .or_default()
+                .push((url, selected, metadata));
+        }
+        let mut migrated = BTreeSet::new();
+        for (hostname, entries) in groups {
+            if let Some(record) = boxes.get(&hostname) {
+                let mut conflicting = Vec::new();
+                for (url, _, _) in entries {
+                    if record.url == url || record.legacy_urls.contains(&url) {
+                        migrated.insert(url);
+                    } else {
+                        conflicting.push(url);
+                    }
+                }
+                if !conflicting.is_empty() {
+                    conflicting.push(record.url.clone());
+                    boxes.remove(&hostname);
+                    conflicts.insert(hostname, conflicting);
+                }
+                continue;
+            }
+            if raw
+                .get("boxes")
+                .and_then(Value::as_object)
+                .is_some_and(|records| records.contains_key(&hostname))
+            {
+                continue;
+            }
+            let serial = entries[0]
+                .2
+                .sn
+                .as_deref()
+                .map(str::trim)
+                .filter(|sn| !sn.is_empty());
+            if entries.len() > 1
+                && (serial.is_none()
+                    || entries
+                        .iter()
+                        .any(|(_, _, meta)| meta.sn.as_deref().map(str::trim) != serial))
+            {
+                let urls = entries
+                    .into_iter()
+                    .map(|(url, _, _)| url)
+                    .collect::<Vec<_>>();
+                conflicts.insert(hostname, urls);
+                continue;
+            }
+            let (url, selected, metadata) = entries
+                .iter()
+                .find(|(_, selected, _)| *selected)
+                .unwrap_or(&entries[0]);
+            let legacy_urls = entries
+                .iter()
+                .map(|(url, _, _)| url.clone())
+                .filter(|alias| alias != url)
+                .collect::<BTreeSet<_>>();
+            migrated.insert(url.clone());
+            migrated.extend(legacy_urls.iter().cloned());
+            boxes.insert(
+                hostname,
+                KnownBox {
+                    url: url.clone(),
+                    selected: *selected,
+                    metadata: metadata.clone(),
+                    legacy_urls,
+                },
+            );
+        }
+        for (hostname, urls) in &conflicts {
+            eprintln!(
+                "teka: hostname {hostname:?} has conflicting endpoints in configuration: {}",
+                urls.join(", ")
+            );
+        }
+        if raw.get("boxes").is_none_or(Value::is_object) {
+            let records = raw
+                .entry("boxes")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap();
+            for (hostname, record) in &boxes {
+                if !records.contains_key(hostname) {
+                    records.insert(hostname.clone(), serde_json::to_value(record)?);
+                }
+            }
+            remove_migrated(&mut raw, &migrated);
+        }
+        Ok(Self {
+            boxes,
+            conflicts,
+            raw,
+        })
+    }
+
+    pub(crate) fn check_hostname(&self, hostname: &str) -> Result<()> {
+        if let Some(urls) = self.conflicts.get(hostname) {
+            bail!("hostname {hostname:?} has conflicting endpoints in configuration: {}; resolve the saved entries first", urls.join(", "));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn id_for_url(&self, url: &str) -> Result<Option<&str>> {
+        let mut matches = self.boxes.iter().filter(|(_, record)| record.url == url);
+        let id = matches.next().map(|(id, _)| id.as_str());
+        ensure!(matches.next().is_none(), "multiple saved box IDs use {url}");
+        Ok(id)
+    }
+
+    pub(crate) fn check_target(&self, id: &str, url: &str) -> Result<()> {
+        self.check_hostname(id)?;
+        if let Some(other) = self.id_for_url(url)?.filter(|other| *other != id) {
+            bail!("{url} is already saved as {other}; forget that box before assigning a new ID");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn selected(&self) -> impl Iterator<Item = (&str, &KnownBox)> {
+        self.boxes
+            .iter()
+            .filter(|(_, record)| record.selected)
+            .map(|(id, record)| (id.as_str(), record))
+    }
+
+    fn records_mut(&mut self) -> Result<&mut Map<String, Value>> {
+        self.raw
+            .entry("boxes")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("invalid boxes map in configuration")
+    }
+}
+
+fn endpoint_hostname(url: &str) -> Result<Option<String>> {
+    Ok(dns_hostname(&reqwest::Url::parse(url)?)?.map(str::to_owned))
+}
+
+pub(crate) fn parse_box_id(id: &str) -> Result<String> {
+    let url = reqwest::Url::parse(&format!("http://{id}/"))?;
+    let hostname = dns_hostname(&url)?.context("box ID must be a hostname")?;
+    ensure!(
+        hostname.eq_ignore_ascii_case(id),
+        "box ID must be a short hostname"
+    );
+    Ok(hostname.to_owned())
+}
+
+fn parse_box(hostname: &str, value: &Value) -> Result<KnownBox> {
+    let mut record: KnownBox = serde_json::from_value(value.clone())?;
+    record.url = canonical_url(&record.url)?;
+    ensure!(
+        parse_box_id(hostname)? == hostname
+            && endpoint_hostname(&record.url)?.is_none_or(|host| host == hostname),
+        "box hostname and URL differ"
+    );
+    record.legacy_urls.retain(|alias| {
+        canonical_url(alias).is_ok_and(|url| {
+            url == *alias
+                && endpoint_hostname(&url).is_ok_and(|host| host.as_deref() == Some(hostname))
+        })
+    });
+    Ok(record)
+}
+
+fn legacy_inventory(raw: &Map<String, Value>) -> BTreeMap<String, bool> {
+    let mut inventory = BTreeMap::new();
+    for (field, selected) in [("devices", false), ("selected_devices", true)] {
+        if let Some(values) = raw.get(field) {
+            if let Some(values) = values.as_array() {
+                for value in values {
+                    match value
+                        .as_str()
+                        .and_then(|value| canonical_url(value).ok())
+                        .filter(|url| endpoint_hostname(url).is_ok())
+                    {
+                        Some(url) => {
+                            inventory.insert(url, selected);
+                        }
+                        None => eprintln!("teka: ignoring invalid {field} entry in configuration"),
+                    }
+                }
+            } else {
+                eprintln!("teka: ignoring invalid {field} in configuration");
+            }
+        }
+    }
+    inventory
+}
+
+fn legacy_metadata(raw: &Map<String, Value>, url: &str) -> Metadata {
+    let Some(records) = raw.get("metadata").and_then(Value::as_object) else {
+        return Metadata::default();
+    };
+    let value = records.get(url).or_else(|| {
+        records.iter().find_map(|(key, value)| {
+            (canonical_url(key).ok().as_deref() == Some(url)).then_some(value)
+        })
+    });
+    value
+        .and_then(|value| match serde_json::from_value(value.clone()) {
+            Ok(metadata) => Some(metadata),
+            Err(_) => {
+                eprintln!("teka: ignoring invalid box metadata in configuration");
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn remove_migrated(raw: &mut Map<String, Value>, migrated: &BTreeSet<String>) {
+    let was_migrated = |value: &str| canonical_url(value).is_ok_and(|url| migrated.contains(&url));
+    for field in ["devices", "selected_devices"] {
+        if let Some(values) = raw.get_mut(field).and_then(Value::as_array_mut) {
+            values.retain(|value| !value.as_str().is_some_and(was_migrated));
+            if values.is_empty() {
+                raw.remove(field);
+            }
+        }
+    }
+    if let Some(records) = raw.get_mut("metadata").and_then(Value::as_object_mut) {
+        records.retain(|url, value| {
+            !was_migrated(url)
+                || !value.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| {
+                        matches!(key.as_str(), "pn" | "sn")
+                            && (value.is_string() || value.is_null())
+                    })
+                })
+        });
+        if records.is_empty() {
+            raw.remove("metadata");
+        }
+    }
 }
 
 pub(crate) fn connections() -> Result<Config> {
@@ -54,38 +321,29 @@ pub(crate) fn connections() -> Result<Config> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let mut config: Config = serde_json::from_slice(&contents)
-        .with_context(|| format!("invalid configuration in {}", path.display()))?;
-    config.devices = config
-        .devices
-        .iter()
-        .map(|device| canonical_url(device))
-        .collect::<Result<_>>()
-        .context("invalid saved device in configuration")?;
-    config.selected_devices = config
-        .selected_devices
-        .iter()
-        .map(|device| canonical_url(device))
-        .collect::<Result<_>>()
-        .context("invalid selected device in configuration")?;
-    config
-        .devices
-        .extend(config.selected_devices.iter().cloned());
-    config.metadata = config
-        .metadata
-        .into_iter()
-        .map(|(url, metadata)| Ok((canonical_url(&url)?, metadata)))
-        .collect::<Result<_>>()
-        .context("invalid device metadata in configuration")?;
-    Ok(config)
+    Config::parse(
+        serde_json::from_slice(&contents)
+            .with_context(|| format!("invalid configuration in {}", path.display()))?,
+    )
+}
+
+fn lock_config() -> Result<File> {
+    let path = config_path()?.with_file_name("config.lock");
+    fs::create_dir_all(path.parent().unwrap())?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock().context("lock box configuration")?;
+    Ok(file)
 }
 
 fn save_config(config: &Config) -> Result<()> {
     let path = config_path()?;
     let parent = path.parent().context("configuration path has no parent")?;
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    writeln!(file, "{}", serde_json::to_string(config)?)?;
+    writeln!(file, "{}", serde_json::to_string_pretty(&config.raw)?)?;
     file.as_file().sync_all()?;
     file.persist(&path)
         .with_context(|| format!("save {}", path.display()))?;
@@ -100,31 +358,85 @@ fn config_path() -> Result<PathBuf> {
     Ok(directory.join("teka/config.json"))
 }
 
+#[derive(Clone, Copy)]
+enum Key<'a> {
+    BoxId(&'a str),
+    LegacyUrl(&'a str),
+}
+
+impl<'a> Key<'a> {
+    fn value(self) -> &'a str {
+        match self {
+            Self::BoxId(value) | Self::LegacyUrl(value) => value,
+        }
+    }
+
+    fn label(self) -> Result<String> {
+        let box_id = match self {
+            Self::BoxId(id) => id.to_owned(),
+            Self::LegacyUrl(url) => {
+                endpoint_hostname(url)?.context("legacy credential URL requires a hostname")?
+            }
+        };
+        Ok(format!("Teka {box_id}"))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Secret {
+    // Keep the endpoint with the secret so editing config cannot redirect a password.
+    endpoint: String,
+    password: String,
+    sn: Option<String>,
+}
+
+pub(crate) struct SavedPassword {
+    pub password: String,
+    pub legacy: bool,
+}
+
+impl Config {
+    pub(crate) fn password(&self, url: &str) -> Result<Option<SavedPassword>> {
+        let Some(box_id) = self.id_for_url(url)? else {
+            return Ok(None);
+        };
+        if let Some(secret) = get(Key::BoxId(box_id))? {
+            let secret: Secret =
+                serde_json::from_str(&secret).context("invalid saved box credential")?;
+            if secret.endpoint == url {
+                return Ok(Some(SavedPassword {
+                    password: secret.password,
+                    legacy: false,
+                }));
+            }
+        }
+        if endpoint_hostname(url)?.is_none() {
+            return Ok(None);
+        }
+        Ok(get(Key::LegacyUrl(url))?.map(|password| SavedPassword {
+            password,
+            legacy: true,
+        }))
+    }
+}
+
 fn decode_password(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| anyhow!("credential store password is not valid UTF-8"))
 }
 
-fn credential_label(device: &str) -> Result<String> {
-    let url = reqwest::Url::parse(device)?;
-    Ok(format!("Teka {}", crate::device::short_hostname(&url)?))
-}
-
 #[cfg(target_os = "linux")]
-pub(crate) fn get(device: &str) -> Result<Option<String>> {
-    linux_store(device, |_, item, _| {
+fn get(key: Key<'_>) -> Result<Option<String>> {
+    linux_store(key, |_, item, _| {
         item.map(|item| decode_password(item.get_secret()?))
             .transpose()
     })
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn set(device: &str, password: Option<&str>, metadata: &Metadata) -> Result<()> {
-    let label = credential_label(device)?;
-    linux_store(device, |collection, item, attrs| {
-        let attrs = attrs
-            .into_iter()
-            .chain(metadata.sn.as_deref().map(|sn| ("sn", sn)))
-            .collect();
+fn set(key: Key<'_>, password: Option<&str>, sn: Option<&str>) -> Result<()> {
+    let label = key.label()?;
+    linux_store(key, |collection, item, attrs| {
+        let attrs = attrs.into_iter().chain(sn.map(|sn| ("sn", sn))).collect();
         match (item, password.map(str::as_bytes)) {
             (Some(item), Some(secret)) => {
                 item.set_secret(secret, "text/plain")?;
@@ -143,7 +455,7 @@ pub(crate) fn set(device: &str, password: Option<&str>, metadata: &Metadata) -> 
 
 #[cfg(target_os = "linux")]
 fn linux_store<T>(
-    device: &str,
+    key: Key<'_>,
     operation: impl FnOnce(&Collection<'_>, Option<Item<'_>>, HashMap<&str, &str>) -> Result<T>,
 ) -> Result<T> {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
@@ -158,7 +470,11 @@ fn linux_store<T>(
     let collection = service
         .get_default_collection()
         .context("Secret Service default collection is unavailable")?;
-    let attrs = HashMap::from([("service", SERVICE), ("url", device)]);
+    let attribute = match key {
+        Key::BoxId(_) => "hostname",
+        Key::LegacyUrl(_) => "url",
+    };
+    let attrs = HashMap::from([("service", SERVICE), (attribute, key.value())]);
     let items = service.search_items(attrs.clone())?;
     if collection.is_locked()? || !items.locked.is_empty() {
         bail!("Secret Service collection is locked; unlock it before using teka");
@@ -169,11 +485,11 @@ fn linux_store<T>(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn get(device: &str) -> Result<Option<String>> {
+fn get(key: Key<'_>) -> Result<Option<String>> {
     let _interaction = SecKeychain::user_interaction_allowed()?
         .then(SecKeychain::disable_user_interaction)
         .transpose()?;
-    match SecKeychain::default_for_domain(User)?.find_generic_password(SERVICE, device) {
+    match SecKeychain::default_for_domain(User)?.find_generic_password(SERVICE, key.value()) {
         Ok((bytes, _)) => Ok(Some(decode_password(bytes.to_vec())?)),
         Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
         Err(error) => Err(error).context("credential store is locked or inaccessible"),
@@ -181,29 +497,23 @@ pub(crate) fn get(device: &str) -> Result<Option<String>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn set(device: &str, password: Option<&str>, metadata: &Metadata) -> Result<()> {
+fn set(key: Key<'_>, password: Option<&str>, sn: Option<&str>) -> Result<()> {
     let keychain = SecKeychain::default_for_domain(User)?;
     let mut query = ItemSearchOptions::new();
     query
         .keychains(std::slice::from_ref(&keychain))
         .class(ItemClass::generic_password())
         .service(SERVICE)
-        .account(device);
+        .account(key.value());
     if let Some(password) = password {
         keychain
-            .set_generic_password(SERVICE, device, password.as_bytes())
+            .set_generic_password(SERVICE, key.value(), password.as_bytes())
             .context("save device credential")?;
         return update_item(
             &query,
             ItemUpdateOptions::new()
-                .set_label(credential_label(device)?)
-                .set_comment(
-                    metadata
-                        .sn
-                        .as_deref()
-                        .map(|sn| format!("SN: {sn}"))
-                        .unwrap_or_default(),
-                ),
+                .set_label(key.label()?)
+                .set_comment(sn.map(|sn| format!("SN: {sn}")).unwrap_or_default()),
         )
         .context("update device credential metadata");
     }
@@ -214,67 +524,199 @@ pub(crate) fn set(device: &str, password: Option<&str>, metadata: &Metadata) -> 
     }
 }
 
-pub(crate) fn save_connection(
-    device: &str,
-    password: Option<&str>,
-    metadata: &Metadata,
+struct CredentialUpdate {
+    box_id: String,
+    legacy_urls: BTreeSet<String>,
+    secret: Option<Secret>,
+    previous_sn: Option<String>,
+}
+
+fn save_with_credentials(
+    updates: &[CredentialUpdate],
+    save: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let device = canonical_url(device)?;
-    let mut config = connections()?;
-    config.devices.insert(device.clone());
-    let previous_metadata = config
-        .metadata
-        .insert(device.clone(), metadata.clone())
-        .unwrap_or_default();
-    let previous = password.map(|_| get(&device)).transpose()?.flatten();
-    if password.is_some() {
-        set(&device, password, metadata)?;
-    }
-    let result = save_config(&config);
-    if result.is_err() && password.is_some() {
-        if let Err(rollback) = set(&device, previous.as_deref(), &previous_metadata) {
-            return result.context(format!("restore previous credential failed: {rollback}"));
+    let mut rollback = Vec::new();
+    let result = (|| {
+        for update in updates {
+            let key = Key::BoxId(&update.box_id);
+            let old = get(key)?;
+            let old_sn = old
+                .as_deref()
+                .map(serde_json::from_str::<Secret>)
+                .transpose()?
+                .and_then(|secret| secret.sn);
+            let encoded = update
+                .secret
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            if old.is_some() || encoded.is_some() {
+                rollback.push((key, old, old_sn));
+                set(
+                    key,
+                    encoded.as_deref(),
+                    update
+                        .secret
+                        .as_ref()
+                        .and_then(|secret| secret.sn.as_deref()),
+                )?;
+            }
+            for url in &update.legacy_urls {
+                let key = Key::LegacyUrl(url);
+                if let Some(password) = get(key)? {
+                    rollback.push((key, Some(password), update.previous_sn.clone()));
+                    set(key, None, None)?;
+                }
+            }
         }
-    }
-    result
-}
-
-pub(crate) fn forget_connection(device: &str) -> Result<()> {
-    let mut config = connections()?;
-    let previous = get(device)?;
-    let metadata = config.metadata.remove(device).unwrap_or_default();
-    set(device, None, &metadata)?;
-    config.devices.remove(device);
-    config.selected_devices.remove(device);
-    let result = save_config(&config);
+        save()
+    })();
     if result.is_err() {
-        if let Err(rollback) = set(device, previous.as_deref(), &metadata) {
-            return result.context(format!("restore previous credential failed: {rollback}"));
+        let mut first_error = None;
+        for (key, password, sn) in rollback.into_iter().rev() {
+            if let Err(error) = set(key, password.as_deref(), sn.as_deref()) {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return result.context(format!("restore previous credential failed: {error}"));
         }
     }
     result
 }
 
-pub(crate) fn set_selection(devices: &[String]) -> Result<()> {
-    let mut config = connections()?;
-    config.selected_devices = devices.iter().cloned().collect();
-    save_config(&config)
+pub(crate) fn migrate_password(url: &str, password: &str) -> Result<()> {
+    let _lock = lock_config()?;
+    let config = connections()?;
+    if config
+        .password(url)?
+        .is_some_and(|saved| saved.legacy && saved.password == password)
+    {
+        let box_id = config
+            .id_for_url(url)?
+            .context("saved box requires a hostname")?;
+        let metadata = &config.boxes[box_id].metadata;
+        let secret = Secret {
+            endpoint: url.to_owned(),
+            password: password.to_owned(),
+            sn: metadata.sn.clone(),
+        };
+        let update = CredentialUpdate {
+            box_id: box_id.to_owned(),
+            legacy_urls: BTreeSet::from([url.to_owned()]),
+            secret: Some(secret),
+            previous_sn: metadata.sn.clone(),
+        };
+        save_with_credentials(&[update], || Ok(()))?;
+    }
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) struct Connection<'a> {
+    pub id: String,
+    pub url: &'a str,
+    pub password: Option<String>,
+    pub metadata: &'a Metadata,
+}
 
-    #[test]
-    fn credential_labels_shorten_domains_and_preserve_ip_addresses() {
-        for (url, expected) in [
-            ("http://teka-123.local/", "Teka teka-123"),
-            ("https://teka-123.sfo.example:8443/base/", "Teka teka-123"),
-            ("http://teka-123/", "Teka teka-123"),
-            ("http://192.0.2.1/", "Teka 192.0.2.1"),
-            ("http://[fd00::1]/", "Teka [fd00::1]"),
-        ] {
-            assert_eq!(credential_label(url).unwrap(), expected);
+pub(crate) fn save_selection(selection: &[Connection<'_>]) -> Result<()> {
+    let _lock = lock_config()?;
+    let mut config = connections()?;
+    let mut selected = BTreeSet::new();
+    let mut updates = Vec::new();
+    for Connection {
+        id,
+        url,
+        password,
+        metadata,
+    } in selection
+    {
+        let box_id = parse_box_id(id)?;
+        ensure!(
+            endpoint_hostname(url)?.is_none_or(|host| host == box_id),
+            "box ID must match the URL hostname"
+        );
+        config.check_target(&box_id, url)?;
+        selected.insert(box_id.clone());
+        let previous = config.boxes.get(&box_id);
+        let previous_sn = previous.and_then(|record| record.metadata.sn.clone());
+        let mut legacy_urls = previous
+            .map(|record| record.legacy_urls.clone())
+            .unwrap_or_default();
+        if let Some(previous) = previous.filter(|record| record.url != *url) {
+            if endpoint_hostname(&previous.url)?.is_some() {
+                legacy_urls.insert(previous.url.clone());
+            }
+        }
+        let record = config
+            .records_mut()?
+            .entry(box_id.clone())
+            .or_insert_with(|| json!({}));
+        if !record.is_object() {
+            *record = json!({});
+        }
+        record["url"] = json!(url);
+        record["selected"] = json!(true);
+        record["pn"] = json!(metadata.pn);
+        record["sn"] = json!(metadata.sn);
+        if let Some(password) = password {
+            record.as_object_mut().unwrap().remove("legacy_urls");
+            if endpoint_hostname(url)?.is_some() {
+                legacy_urls.insert((*url).to_owned());
+            }
+            updates.push(CredentialUpdate {
+                box_id,
+                legacy_urls,
+                secret: Some(Secret {
+                    endpoint: (*url).to_owned(),
+                    password: password.clone(),
+                    sn: metadata.sn.clone(),
+                }),
+                previous_sn,
+            });
+        } else {
+            legacy_urls.remove(*url);
+            if !legacy_urls.is_empty() || record.get("legacy_urls").is_some() {
+                record["legacy_urls"] = json!(legacy_urls);
+            }
         }
     }
+    let deselected: Vec<_> = config
+        .boxes
+        .iter()
+        .filter(|(hostname, record)| record.selected && !selected.contains(*hostname))
+        .map(|(hostname, _)| hostname.clone())
+        .collect();
+    let records = config.records_mut()?;
+    for hostname in deselected {
+        records.get_mut(&hostname).unwrap()["selected"] = json!(false);
+    }
+
+    save_with_credentials(&updates, || save_config(&config))
+}
+
+pub(crate) fn forget_connection(url: &str) -> Result<()> {
+    let _lock = lock_config()?;
+    let mut config = connections()?;
+    let box_id = config
+        .id_for_url(url)?
+        .context("saved box changed; retry forget")?
+        .to_owned();
+    let record = config
+        .boxes
+        .remove(&box_id)
+        .filter(|record| record.url == url)
+        .context("saved box changed; retry forget")?;
+    config.records_mut()?.remove(&box_id);
+    let mut legacy_urls = record.legacy_urls;
+    if endpoint_hostname(&record.url)?.is_some() {
+        legacy_urls.insert(record.url);
+    }
+    let update = CredentialUpdate {
+        box_id,
+        legacy_urls,
+        secret: None,
+        previous_sn: record.metadata.sn,
+    };
+    save_with_credentials(&[update], || save_config(&config))
 }

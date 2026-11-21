@@ -76,23 +76,29 @@ pub fn wait_for_commit(
 }
 
 pub fn run_status(args: StatusOptions) -> Result<()> {
-    let device = args.target.single()?;
-    let client = DeviceClient::new(&device)?;
-    client.authenticate()?;
+    let target = args.target.single_target()?;
+    let label = target.label()?;
+    let client = DeviceClient::new(&target.url)?;
+    client
+        .authenticate()
+        .with_context(|| format!("authenticate {label}"))?;
     let status = client.teka_status()?;
     println!("{}", serde_json::to_string(&status)?);
     Ok(())
 }
 
 pub fn run_update(args: UpdateOptions) -> Result<()> {
-    let device = args.target.single()?;
+    let target = args.target.single_target()?;
+    let label = target.label()?;
     let manifest = teka::tpk::read_single(&args.file, teka::tpk::ComponentType::Os)?;
     let file = args
         .file
         .canonicalize()
         .with_context(|| format!("open {}", args.file.display()))?;
-    let client = DeviceClient::new(&device)?;
-    let password = client.authenticate()?;
+    let client = DeviceClient::new(&target.url)?;
+    let password = client
+        .authenticate()
+        .with_context(|| format!("authenticate {label}"))?;
     let architecture = client.architecture()?;
     ensure!(
         manifest.arch.as_str() == architecture,
@@ -109,8 +115,12 @@ pub fn run_update(args: UpdateOptions) -> Result<()> {
     let response = apply(&client, &file, reboot)?;
     if args.wait && response["result"].as_str() == Some("REBOOTING") {
         let before = before_version.context("missing pre-update version")?;
-        let final_status =
-            wait_for_commit(&device, password.as_deref(), &before, update_deadline()?)?;
+        let final_status = wait_for_commit(
+            &target.url,
+            password.as_deref(),
+            &before,
+            update_deadline()?,
+        )?;
         println!("{}", serde_json::to_string(&final_status)?);
     }
     Ok(())

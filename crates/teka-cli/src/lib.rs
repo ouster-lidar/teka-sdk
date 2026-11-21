@@ -81,7 +81,7 @@ pub enum AppCommand {
     List(build::ListOptions),
     /// Build and deploy project apps or install prebuilt .tpk files
     #[command(
-        after_help = "Pass app IDs or package paths in separate invocations.\n\nExamples:\n  teka app deploy --box http://device.local my-app another-app\n  teka app deploy --box http://device.local ./my-app.tpk\n  teka app deploy --box http://box-1/ --box http://box-2/ my-app another-app"
+        after_help = "Pass app IDs or package paths in separate invocations.\n\nExamples:\n  teka app deploy --box device my-app another-app\n  teka app deploy --box http://device.local ./my-app.tpk\n  teka app deploy --box box-1 --box box-2 my-app another-app"
     )]
     Deploy(deploy::DeployOptions),
     #[command(external_subcommand)]
