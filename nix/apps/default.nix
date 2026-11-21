@@ -80,10 +80,29 @@ let
     ) "Malformed app build ID '${id}'";
     id;
   forSystems = lib.genAttrs systems;
-  appOverlay = final: _: {
-    teka-app-api-js = final.buildPackages.callPackage ../packages/teka-app-api-js { };
-    xterm-web = final.callPackage ../packages/xterm.nix { };
-  };
+  appOverlay =
+    final: prev:
+    let
+      suitesparse = final.suitesparse.overrideAttrs (old: {
+        # Ceres uses CHOLMOD and SPQR. GraphBLAS retains the compiler toolchain.
+        # TODO: Revisit this override when nixpkgs can keep the compiler out of
+        # the Ceres runtime closure: https://github.com/NixOS/nixpkgs/pull/486083
+        cmakeFlags = old.cmakeFlags ++ [
+          (lib.cmakeFeature "SUITESPARSE_ENABLE_PROJECTS" "suitesparse_config;amd;camd;ccolamd;colamd;cholmod;spqr")
+        ];
+      });
+      ceres-solver = final.ceres-solver.override { inherit suitesparse; };
+      ouster-sdk = final.ouster-sdk.override { inherit ceres-solver; };
+    in
+    {
+      teka-app-api-js = final.buildPackages.callPackage ../packages/teka-app-api-js { };
+      xterm-web = final.callPackage ../packages/xterm.nix { };
+      pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
+        (_: pythonPrev: {
+          ouster-sdk = pythonPrev.ouster-sdk.override { inherit ouster-sdk; };
+        })
+      ];
+    };
   waylandOverlay = import ./overlays/wayland-compositors-overlay.nix;
   crossOverlay = import ./overlays/cross.nix;
 
