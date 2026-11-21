@@ -24,6 +24,8 @@ For a temporary shell without installing Teka, run `nix develop` at the reposito
 
 Install from Cargo with `cargo install teka-cli --version 0.1.0 --locked`. Building requires Rust 1.95 or newer and a C toolchain. On macOS, install the Xcode command line tools. App builds and build-environment commands also require Nix with `nix-command flakes` enabled.
 
+On Windows, install and run the Linux CLI inside WSL 2.
+
 UKI verification requires `sbverify` from `sbsigntool` on Linux or `osslsigncode` on macOS (`brew install osslsigncode`). Put the verifier on `PATH` when verifying a package with a UKI.
 
 Supports Linux x86_64/AArch64 and macOS Apple Silicon. `teka build init` prepares a Linux build VM on macOS when needed.
