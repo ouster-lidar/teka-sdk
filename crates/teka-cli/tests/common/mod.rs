@@ -31,3 +31,11 @@ pub fn signing(os: bool) -> (&'static PKey<Private>, &'static X509) {
     });
     (key, certificate)
 }
+
+pub fn tpk_signing(os: bool) -> (teka::tpk::SigningKey, teka::tpk::Certificate) {
+    let (key, cert) = signing(os);
+    (
+        teka::tpk::SigningKey::from_pem(&key.private_key_to_pem_pkcs8().unwrap()).unwrap(),
+        teka::tpk::certificate_from_pem(&cert.to_pem().unwrap()).unwrap(),
+    )
+}

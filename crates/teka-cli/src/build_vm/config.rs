@@ -5,6 +5,7 @@ use crate::{
     plugins::on_path,
 };
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use std::{
     fs,
@@ -122,7 +123,7 @@ fn configuration_text(existing: &str, row: &str) -> String {
 impl Vm {
     fn builder_row(&self) -> Result<String> {
         let host_key = fs::read_to_string(self.root.join("keys/ssh_host_ed25519_key.pub"))?;
-        Ok(format!("ssh-ng://builder@127.0.0.1:{SSH_PORT} aarch64-linux,x86_64-linux {IDENTITY} 4 1 big-parallel,benchmark - {}", openssl::base64::encode_block(host_key.trim().as_bytes())))
+        Ok(format!("ssh-ng://builder@127.0.0.1:{SSH_PORT} aarch64-linux,x86_64-linux {IDENTITY} 4 1 big-parallel,benchmark - {}", STANDARD.encode(host_key.trim().as_bytes())))
     }
 
     fn check_settings(&self, configuration: &Value) -> Result<()> {

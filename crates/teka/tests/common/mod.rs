@@ -9,6 +9,15 @@ use openssl::{
     x509::{X509NameBuilder, X509},
 };
 
+pub fn tpk_cert(certificate: &X509) -> teka::tpk::Certificate {
+    teka::tpk::certificate_from_pem(&certificate.to_pem().unwrap()).unwrap()
+}
+
+#[allow(dead_code)]
+pub fn tpk_key(key: &PKey<Private>) -> teka::tpk::SigningKey {
+    teka::tpk::SigningKey::from_pem(&key.private_key_to_pem_pkcs8().unwrap()).unwrap()
+}
+
 pub fn signer() -> (X509, PKey<Private>) {
     let key = PKey::from_rsa(Rsa::generate(3072).unwrap()).unwrap();
     certificate(key)

@@ -2,7 +2,6 @@
 
 use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
-use openssl::{pkey::PKey, x509::X509};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -166,8 +165,8 @@ pub fn run(command: TpkCommand) -> Result<()> {
                     "duplicate member input"
                 );
             }
-            let private_key = PKey::private_key_from_pem(&std::fs::read(private_key)?)?;
-            let certificate = X509::from_pem(&std::fs::read(certificate)?)?;
+            let private_key = teka::tpk::SigningKey::from_pem(&std::fs::read(private_key)?)?;
+            let certificate = teka::tpk::certificate_from_pem(&std::fs::read(certificate)?)?;
             let parent = output
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())

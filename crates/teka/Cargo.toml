@@ -12,7 +12,7 @@ readme = "README.md"
 default = ["app"]
 app = ["dep:axum", "dep:libc", "dep:parking_lot", "dep:reqwest", "dep:rustix", "dep:sd-notify", "dep:serde", "dep:serde_json", "dep:signal-hook", "dep:socket2", "dep:tokio", "dep:tracing"]
 client = ["dep:anyhow", "dep:mdns-sd", "dep:reqwest", "dep:scopeguard", "dep:serde", "dep:serde_json", "dep:tokio", "reqwest/cookies", "reqwest/rustls-tls"]
-tpk = ["dep:anyhow", "dep:bao-tree", "dep:base64", "dep:crc32fast", "dep:object", "dep:openssl", "dep:serde", "dep:serde_json", "dep:tempfile", "dep:zstd"]
+tpk = ["dep:anyhow", "dep:bao-tree", "dep:base64", "dep:cms", "dep:crc32fast", "dep:der", "dep:object", "dep:ring", "dep:rustls-pki-types", "dep:serde", "dep:serde_json", "dep:spki", "dep:tempfile", "dep:x509-cert", "dep:zeroize", "dep:zstd"]
 
 [[bin]]
 name = "teka-runner"
@@ -24,22 +24,30 @@ anyhow = { version = "1", optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
 bao-tree = { version = "=0.17.0", default-features = false, optional = true }
 base64 = { version = "0.23", optional = true }
+# TODO: Switch to stable CMS 0.3 when released. The release candidate lets us use
+# current DER and X.509 libraries for parsing untrusted input.
+cms = { version = "0.3.0-rc.2", default-features = false, optional = true }
 crc32fast = { version = "1", optional = true }
+der = { version = "0.8", features = ["std", "pem"], optional = true }
 libc = { version = "0.2", optional = true }
 mdns-sd = { version = "0.21", default-features = false, features = ["async"], optional = true }
 object = { version = "0.40", default-features = false, features = ["read_core", "pe", "std"], optional = true }
-openssl = { version = "0.10", optional = true }
 parking_lot = { version = "0.12", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking"], optional = true }
+ring = { version = "0.17", optional = true }
 rustix = { version = "1", features = ["process"], optional = true }
+rustls-pki-types = { version = "1", features = ["std"], optional = true }
 scopeguard = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 signal-hook = { version = "0.3", default-features = false, optional = true }
 socket2 = { version = "0.6", optional = true }
+spki = { version = "0.8", optional = true }
 tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["sync", "time", "signal", "rt-multi-thread", "process"], optional = true }
 tracing = { version = "0.1", optional = true }
+x509-cert = { version = "0.3", default-features = false, features = ["pem"], optional = true }
+zeroize = { version = "1", optional = true }
 zstd = { version = "0.14", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -47,6 +55,9 @@ sd-notify = { version = "0.5", optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
+
+[dev-dependencies]
+openssl = "0.10"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1,15 +1,12 @@
-use crate::tpk::verify::Operational;
+use crate::tpk::{cms, verify::Operational, Certificate};
+use ::cms::content_info::ContentInfo;
 use anyhow::{bail, ensure, Context, Result};
+use der::{pem::LineEnding, Decode, EncodePem, Reader, SliceReader};
 use object::{
     endian::LittleEndian,
     pe::IMAGE_DIRECTORY_ENTRY_SECURITY,
     read::{pe::PeFile64, ReadCache},
     Architecture as PeArchitecture, Object, ObjectSection,
-};
-use openssl::{
-    pkcs7::{Pkcs7, Pkcs7Flags},
-    stack::Stack,
-    x509::X509,
 };
 use serde::Serialize;
 use std::{
@@ -82,7 +79,10 @@ fn with_pe<R: Read + Seek, T>(
 fn run_verifier(command: &mut Command) -> Result<Output> {
     let output = command
         .output()
-        .with_context(|| format!("run {}", command.get_program().to_string_lossy()))
+        .with_context(|| {
+            let tool = command.get_program().to_string_lossy();
+            format!("run {tool}")
+        })
         .context(Operational)?;
     if output.status.code().is_none() {
         return Err(anyhow::anyhow!(
@@ -126,7 +126,7 @@ fn text_section(path: &Path, name: &str) -> Result<Option<String>> {
     })
 }
 
-fn signatures(path: &Path) -> Result<Vec<Pkcs7>> {
+fn signatures(path: &Path) -> Result<Vec<(Vec<u8>, cms::SignedData)>> {
     let mut file = File::open(path).context(Operational)?;
     let length = file.metadata().context(Operational)?.len();
     let (mut offset, end) = with_pe(&mut file, |cache| {
@@ -164,7 +164,12 @@ fn signatures(path: &Path) -> Result<Vec<Pkcs7>> {
         );
         let mut der = vec![0; (size - 8) as usize];
         file.read_exact(&mut der).context(Operational)?;
-        signatures.push(Pkcs7::from_der(&der).context("invalid UKI PKCS#7 signature")?);
+        let mut reader = SliceReader::new(&der)?;
+        let info = ContentInfo::decode(&mut reader).context("invalid UKI PKCS#7 signature")?;
+        let der_len = usize::try_from(reader.position())?;
+        let signed = cms::signed_data(info)?;
+        der.truncate(der_len);
+        signatures.push((der, signed));
         let aligned = size
             .checked_add(7)
             .context("UKI certificate alignment overflow")?
@@ -178,16 +183,21 @@ fn signatures(path: &Path) -> Result<Vec<Pkcs7>> {
     Ok(signatures)
 }
 
-pub fn embedded_certificates(path: &Path) -> Result<Vec<X509>> {
-    let empty = Stack::new()?;
+pub fn embedded_certificates(path: &Path) -> Result<Vec<Certificate>> {
     let mut certificates = Vec::new();
-    for signature in signatures(path)? {
-        certificates.extend(signature.signers(&empty, Pkcs7Flags::empty())?);
+    for (_, signed) in signatures(path)? {
+        for signer in signed.signer_infos.0.iter() {
+            certificates.extend(cms::signer_certificates(&signed, signer).cloned());
+        }
     }
     Ok(certificates)
 }
 
-pub fn verify(path: &Path, trusted: &[X509], expected_root_hash: &str) -> Result<VerifiedUki> {
+pub fn verify(
+    path: &Path,
+    trusted: &[Certificate],
+    expected_root_hash: &str,
+) -> Result<VerifiedUki> {
     ensure!(
         !trusted.is_empty(),
         "UKI verification requires explicit trusted certificates"
@@ -204,64 +214,73 @@ pub fn verify(path: &Path, trusted: &[X509], expected_root_hash: &str) -> Result
         "UKI root hash does not match component"
     );
 
-    let empty = Stack::new()?;
-    for signature in signatures(path)? {
-        let der = signature.to_der()?;
-        let mut detached = tempfile::NamedTempFile::new().context(Operational)?;
-        detached.write_all(&der).context(Operational)?;
-        for signer in signature.signers(&empty, Pkcs7Flags::empty())? {
-            let signer_der = signer.to_der()?;
-            if !trusted
-                .iter()
-                .any(|certificate| certificate.to_der().is_ok_and(|der| der == signer_der))
+    for (der, signed) in signatures(path)? {
+        for signer in signed.signer_infos.0.iter() {
+            for certificate in cms::signer_certificates(&signed, signer)
+                .filter(|certificate| trusted.contains(certificate))
             {
-                continue;
+                if verify_signature(path, &der, certificate)? {
+                    return Ok(VerifiedUki {
+                        size: std::fs::metadata(path).context(Operational)?.len(),
+                        root_hash: root_hash.to_owned(),
+                    });
+                }
             }
-            let mut certificate = tempfile::NamedTempFile::new().context(Operational)?;
-            certificate
-                .write_all(&signer.to_pem()?)
-                .context(Operational)?;
-            #[cfg(not(target_os = "macos"))]
-            let output = run_verifier(
-                Command::new(option_env!("TEKA_SBVERIFY").unwrap_or("sbverify"))
-                    .arg("--cert")
-                    .arg(certificate.path())
-                    .arg("--detached")
-                    .arg(detached.path())
-                    .arg("--")
-                    .arg(path),
-            )?;
-            #[cfg(target_os = "macos")]
-            let output = osslsigncode(path, certificate.path(), &signer)?;
-            if !output.status.success() {
-                continue;
-            }
-            return Ok(VerifiedUki {
-                size: std::fs::metadata(path).context(Operational)?.len(),
-                root_hash: root_hash.to_owned(),
-            });
         }
     }
     bail!("UKI has no valid signature from a trusted certificate")
 }
 
-#[cfg(target_os = "macos")]
-fn osslsigncode(path: &Path, certificate: &Path, signer: &X509) -> Result<std::process::Output> {
-    run_verifier(
-        Command::new(option_env!("TEKA_OSSLSIGNCODE").unwrap_or("osslsigncode"))
+fn verify_signature(path: &Path, _der: &[u8], signer: &Certificate) -> Result<bool> {
+    let mut certificate = tempfile::NamedTempFile::new().context(Operational)?;
+    certificate
+        .write_all(signer.to_pem(LineEnding::LF)?.as_bytes())
+        .context(Operational)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut detached = tempfile::NamedTempFile::new().context(Operational)?;
+        detached.write_all(_der).context(Operational)?;
+        let mut command = Command::new("sbverify");
+        command
+            .arg("--cert")
+            .arg(certificate.path())
+            .arg("--detached")
+            .arg(detached.path())
+            .arg("--")
+            .arg(path);
+        verifier_status(&mut command, "install sbsigntool and put sbverify on PATH")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("osslsigncode");
+        command
             .args(["verify", "-in"])
             .arg(path)
             .arg("-CAfile")
-            .arg(certificate)
+            .arg(certificate.path())
             .arg("-require-leaf-hash")
-            .arg(format!("sha256:{}", crate::tpk::cms::fingerprint(signer)?))
-            .args(["-ignore-timestamp", "-ignore-crl"]),
-    )
+            .arg(format!("sha256:{}", cms::fingerprint(signer)?))
+            .args(["-ignore-timestamp", "-ignore-crl"]);
+        verifier_status(&mut command, "install osslsigncode and put it on PATH")
+    }
+}
+
+fn verifier_status(command: &mut Command, install: &str) -> Result<bool> {
+    match run_verifier(command) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            Err(error).with_context(|| install.to_owned())
+        }
+        result => result.map(|output| output.status.success()),
+    }
 }
 
 pub fn verify_component(
     path: &Path,
-    trusted: &[X509],
+    trusted: &[Certificate],
     component: &crate::tpk::Component,
     arch: crate::tpk::Architecture,
 ) -> Result<VerifiedUki> {
@@ -358,8 +377,13 @@ mod tests {
     #[test]
     fn verifier_launch_and_signal_failures_are_operational() {
         let directory = tempfile::tempdir().unwrap();
-        let error = run_verifier(&mut Command::new(directory.path().join("missing"))).unwrap_err();
+        let error = verifier_status(
+            &mut Command::new(directory.path().join("missing")),
+            "install the verifier",
+        )
+        .unwrap_err();
         assert!(error.is::<Operational>());
+        assert_eq!(error.to_string(), "install the verifier");
         let error = run_verifier(Command::new("sh").args(["-c", "kill -TERM $$"])).unwrap_err();
         assert!(error.is::<Operational>());
         let rejected = run_verifier(Command::new("sh").args(["-c", "exit 1"])).unwrap();

@@ -132,7 +132,7 @@ fn reads_gpt_and_verifies_signatures() {
         let image = Image::read(&mut Cursor::new(&disk), 0, disk.len() as u64, arch).unwrap();
         assert_eq!(image.size, disk.len() as u64);
         image
-            .verify_signature(std::slice::from_ref(&certificate), ComponentType::App)
+            .verify_signature(&[common::tpk_cert(&certificate)], ComponentType::App)
             .unwrap();
     }
     let (wrong, _) = common::signer();
@@ -144,7 +144,7 @@ fn reads_gpt_and_verifies_signatures() {
     )
     .unwrap();
     assert!(image
-        .verify_signature(&[wrong], ComponentType::App)
+        .verify_signature(&[common::tpk_cert(&wrong)], ComponentType::App)
         .is_err());
     let (app_certificate, app_key) = ec_cert();
     let app_image = Image::read(
@@ -159,7 +159,7 @@ fn reads_gpt_and_verifies_signatures() {
     .unwrap();
     for kind in [ComponentType::App, ComponentType::Os] {
         assert!(app_image
-            .verify_signature(std::slice::from_ref(&app_certificate), kind)
+            .verify_signature(&[common::tpk_cert(&app_certificate)], kind)
             .is_err());
     }
     let (os_certificate, os_key) = common::signer();
@@ -174,7 +174,7 @@ fn reads_gpt_and_verifies_signatures() {
     )
     .unwrap();
     os_image
-        .verify_signature(std::slice::from_ref(&os_certificate), ComponentType::Os)
+        .verify_signature(&[common::tpk_cert(&os_certificate)], ComponentType::Os)
         .unwrap();
     let component: Component = serde_json::from_value(serde_json::json!({
         "type":"app", "version":"1", "id":"demo", "root_hash":HASH,

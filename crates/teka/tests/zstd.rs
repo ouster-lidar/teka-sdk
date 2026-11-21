@@ -117,8 +117,8 @@ fn zstd_transport() {
             &serde_json::to_vec(&draft).unwrap(),
             &BTreeMap::from([("demo.raw".into(), raw.clone())]),
             teka::tpk::DEFAULT_ZSTD_LEVEL,
-            &key,
-            &certificate,
+            &common::tpk_key(&key),
+            &common::tpk_cert(&certificate),
         )
         .unwrap();
         verify(&enc).unwrap();

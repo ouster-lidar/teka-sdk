@@ -1,6 +1,8 @@
+use crate::tpk::Certificate;
 use crate::tpk::{image::Image, uki::VerifiedUki, ComponentType, Package};
 use anyhow::{ensure, Context, Result};
-use openssl::x509::X509;
+use der::Decode;
+use rustls_pki_types::{pem::PemObject, CertificateDer};
 use serde::Serialize;
 use std::{
     fs,
@@ -32,17 +34,19 @@ fn stage_uki(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
 
 #[derive(Default)]
 pub struct Certificates {
-    pub app: Vec<X509>,
-    pub os: Vec<X509>,
+    pub app: Vec<Certificate>,
+    pub os: Vec<Certificate>,
 }
 
 impl Certificates {
     pub fn load(directory: &Path) -> Result<Self> {
         ensure!(directory.is_dir(), "trust directory does not exist");
-        let load = |name: &str| -> Result<Vec<X509>> {
+        let load = |name: &str| -> Result<Vec<Certificate>> {
             let path = directory.join(name);
             match fs::read(&path) {
-                Ok(bytes) => Ok(X509::stack_from_pem(&bytes)?),
+                Ok(bytes) => CertificateDer::pem_slice_iter(&bytes)
+                    .map(|cert| Ok(Certificate::from_der(cert?.as_ref())?))
+                    .collect(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
                 Err(error) => Err(error)
                     .with_context(|| format!("read certificate bundle {}", path.display())),

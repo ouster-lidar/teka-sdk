@@ -55,8 +55,8 @@ fn package_round_trip_and_rejects_invalid_input() {
         &mut bytes,
         &manifest,
         &BTreeMap::from([("demo.raw".into(), raw)]),
-        &key,
-        &certificate,
+        &common::tpk_key(&key),
+        &common::tpk_cert(&certificate),
     )
     .unwrap();
     assert_eq!(&bytes[..8], b"TPK 1\n\0\0");
@@ -140,7 +140,7 @@ fn requires_exact_bounded_signature_and_unambiguous_manifest() {
         );
     }
     let certs = teka::tpk::verify::Certificates {
-        app: vec![certificate],
+        app: vec![common::tpk_cert(&certificate)],
         os: vec![],
     };
     let mut changed = package.clone();
@@ -165,7 +165,7 @@ fn requires_exact_bounded_signature_and_unambiguous_manifest() {
 fn authenticates_before_parsing_json_and_enforces_signed_geometry() {
     let (certificate, key) = common::signer();
     let trust = teka::tpk::verify::Certificates {
-        app: vec![certificate.clone()],
+        app: vec![common::tpk_cert(&certificate)],
         os: vec![],
     };
     let bytes = fixture::archive(
@@ -188,7 +188,7 @@ fn authenticates_before_parsing_json_and_enforces_signed_geometry() {
     );
     let (wrong, _) = common::signer();
     let wrong_trust = teka::tpk::verify::Certificates {
-        app: vec![wrong],
+        app: vec![common::tpk_cert(&wrong)],
         os: vec![],
     };
     assert!(read_trusted(&mut Cursor::new(&bytes), &wrong_trust)
@@ -277,8 +277,8 @@ fn os_manifests_require_os_role_trust() {
         &app_key,
     );
     let trust = teka::tpk::verify::Certificates {
-        app: vec![app_certificate],
-        os: vec![os_certificate],
+        app: vec![common::tpk_cert(&app_certificate)],
+        os: vec![common::tpk_cert(&os_certificate)],
     };
     let error = read_trusted(&mut Cursor::new(&archive), &trust).unwrap_err();
     assert!(
@@ -350,8 +350,8 @@ fn concatenated_payload_has_no_headers_padding_or_termination() {
         &serde_json::to_vec(&manifest).unwrap(),
         &files,
         3,
-        &key,
-        &certificate,
+        &common::tpk_key(&key),
+        &common::tpk_cert(&certificate),
     )
     .unwrap();
     let mut source = Cursor::new(&bytes);

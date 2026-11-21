@@ -1,100 +1,54 @@
-use crate::tpk::ComponentType;
+use crate::tpk::{Certificate, ComponentType, SigningKey};
 use anyhow::{ensure, Context, Result};
-use openssl::{
-    cms::{CMSOptions, CmsContentInfo},
-    hash::MessageDigest,
-    pkcs7::{Pkcs7, Pkcs7Flags},
-    pkey::{PKeyRef, Private},
-    stack::Stack,
-    x509::{X509Ref, X509},
+use cms::{
+    cert::{CertificateChoices, IssuerAndSerialNumber},
+    content_info::{CmsVersion, ContentInfo},
+    revocation::RevocationInfoChoices,
+    signed_data::{
+        DigestAlgorithmIdentifiers, EncapsulatedContentInfo, SignerIdentifier, SignerInfo,
+        SignerInfos,
+    },
 };
+use der::{
+    asn1::{Any, ObjectIdentifier, OctetString},
+    Decode, Encode, Tag, Tagged,
+};
+use ring::{digest, rand::SystemRandom, signature};
+use spki::AlgorithmIdentifierOwned;
 
-const SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2];
-const DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1];
-const SHA256: &[u8] = &[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1];
+const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
+const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
+const ID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+const ID_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const RSA_BYTES: usize = 3072 / 8;
 
-// Inspect the fields OpenSSL's safe CMS API does not expose. Only definite,
-// minimally encoded DER lengths are accepted, including at the outer boundary.
-fn field<'a>(input: &mut &'a [u8], tag: u8) -> Result<&'a [u8]> {
-    ensure!(input.len() >= 2 && input[0] == tag, "unexpected CMS field");
-    let mut length = usize::from(input[1]);
-    let mut start = 2;
-    if length & 0x80 != 0 {
-        let count = length & 0x7f;
-        ensure!(
-            count > 0
-                && count <= std::mem::size_of::<usize>()
-                && input.len() >= 2 + count
-                && input[2] != 0,
-            "invalid CMS DER length"
-        );
-        length = 0;
-        for byte in &input[2..2 + count] {
-            length = length
-                .checked_mul(256)
-                .and_then(|n| n.checked_add(usize::from(*byte)))
-                .context("CMS length overflow")?;
-        }
-        ensure!(length >= 128, "nonminimal CMS DER length");
-        start += count;
-    }
-    let end = start.checked_add(length).context("CMS length overflow")?;
-    ensure!(end <= input.len(), "truncated CMS field");
-    let value = &input[start..end];
-    *input = &input[end..];
-    Ok(value)
+// OpenSSL's PKCS#7 writer preserves certificate order in the implicit set.
+#[derive(der::Sequence)]
+pub(super) struct SignedData {
+    version: CmsVersion,
+    digest_algorithms: DigestAlgorithmIdentifiers,
+    encap_content_info: EncapsulatedContentInfo,
+    #[asn1(context_specific = "0", tag_mode = "IMPLICIT", optional = "true")]
+    certificates: Option<Vec<CertificateChoices>>,
+    #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
+    crls: Option<RevocationInfoChoices>,
+    pub(super) signer_infos: SignerInfos,
 }
 
-fn algorithm<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let mut fields = field(input, 0x30)?;
-    let oid = field(&mut fields, 6)?;
-    if !fields.is_empty() {
-        ensure!(
-            field(&mut fields, 5)?.is_empty(),
-            "unsupported CMS algorithm parameters"
-        );
-    }
-    ensure!(fields.is_empty(), "invalid CMS algorithm");
-    Ok(oid)
+pub(super) fn signed_data(info: ContentInfo) -> Result<SignedData> {
+    ensure!(info.content_type == ID_SIGNED_DATA, "CMS is not SignedData");
+    Ok(info.content.decode_as()?)
 }
 
-fn signed_data(der: &[u8]) -> Result<&[u8]> {
-    let mut bytes = der;
-    let mut content = field(&mut bytes, 0x30)?;
-    ensure!(bytes.is_empty(), "trailing CMS data");
-    ensure!(
-        field(&mut content, 6)? == SIGNED_DATA,
-        "CMS is not SignedData"
-    );
-    let mut explicit = field(&mut content, 0xa0)?;
-    ensure!(content.is_empty(), "unexpected CMS content");
-    let signed = field(&mut explicit, 0x30)?;
-    ensure!(explicit.is_empty(), "unexpected CMS SignedData");
+fn parse(der: &[u8]) -> Result<SignedData> {
+    let info = ContentInfo::from_der(der).context("parse CMS signature")?;
+    let signed = signed_data(info)?;
+    let canonical = ContentInfo {
+        content_type: ID_SIGNED_DATA,
+        content: Any::encode_from(&signed)?,
+    };
+    ensure!(canonical.to_der()? == der, "CMS is not canonical DER");
     Ok(signed)
-}
-
-fn encapsulated<'a>(input: &mut &'a [u8]) -> Result<Option<&'a [u8]>> {
-    let mut content = field(input, 0x30)?;
-    ensure!(
-        field(&mut content, 6)? == DATA,
-        "CMS content is not binary data"
-    );
-    if content.is_empty() {
-        return Ok(None);
-    }
-    let mut explicit = field(&mut content, 0xa0)?;
-    let bytes = field(&mut explicit, 4)?;
-    ensure!(
-        content.is_empty() && explicit.is_empty(),
-        "invalid CMS content"
-    );
-    Ok(Some(bytes))
-}
-
-fn parse(der: &[u8]) -> Result<Pkcs7> {
-    let cms = Pkcs7::from_der(der).context("parse CMS signature")?;
-    ensure!(cms.to_der()? == der, "CMS is not canonical DER");
-    Ok(cms)
 }
 
 fn manifest_size(content: &[u8]) -> Result<()> {
@@ -105,221 +59,282 @@ fn manifest_size(content: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn manifest(der: &[u8]) -> Result<Vec<u8>> {
-    let mut signed = signed_data(der)?;
-    field(&mut signed, 2)?;
-    field(&mut signed, 0x31)?;
-    let content = encapsulated(&mut signed)?.context("CMS manifest content must be attached")?;
-    manifest_size(content)?;
-    parse(der)?;
-    Ok(content.to_vec())
-}
-
-#[derive(Clone, Copy)]
-enum Mode {
-    Attached,
-    Detached,
-}
-
-pub(crate) fn validate(der: &[u8]) -> Result<()> {
-    validate_profile(der, Mode::Detached)
-}
-
-fn validate_profile(der: &[u8], mode: Mode) -> Result<()> {
-    let mut signed = signed_data(der)?;
+fn content(signed: &SignedData) -> Result<Option<&[u8]>> {
     ensure!(
-        field(&mut signed, 2)? == [1],
+        signed.encap_content_info.econtent_type == ID_DATA,
+        "CMS content is not binary data"
+    );
+    signed
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .map(|bytes| {
+            ensure!(bytes.tag() == Tag::OctetString, "invalid CMS content");
+            Ok(bytes.value())
+        })
+        .transpose()
+}
+
+pub(crate) fn manifest(der: &[u8]) -> Result<Vec<u8>> {
+    let signed = parse(der)?;
+    let bytes = content(&signed)?.context("CMS manifest content must be attached")?;
+    manifest_size(bytes)?;
+    Ok(bytes.to_vec())
+}
+
+fn is_algorithm(algorithm: &AlgorithmIdentifierOwned, oid: ObjectIdentifier) -> bool {
+    algorithm.oid == oid
+        && algorithm
+            .parameters
+            .as_ref()
+            .is_none_or(|value| value == &Any::null())
+}
+
+fn issuer_and_serial(certificate: &Certificate) -> SignerIdentifier {
+    let tbs = certificate.tbs_certificate();
+    SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+        issuer: tbs.issuer().clone(),
+        serial_number: tbs.serial_number().clone(),
+    })
+}
+
+pub(super) fn signer_certificates<'a>(
+    signed: &'a SignedData,
+    signer: &'a SignerInfo,
+) -> impl Iterator<Item = &'a Certificate> {
+    signed
+        .certificates
+        .iter()
+        .flat_map(|certificates| certificates.iter())
+        .filter_map(move |choice| match choice {
+            CertificateChoices::Certificate(certificate)
+                if issuer_and_serial(certificate) == signer.sid =>
+            {
+                Some(certificate)
+            }
+            _ => None,
+        })
+}
+
+fn checked_profile(signed: &SignedData, attached: bool) -> Result<&SignerInfo> {
+    ensure!(
+        signed.version == CmsVersion::V1,
         "unsupported CMS SignedData version"
     );
-    let mut algorithms = field(&mut signed, 0x31)?;
     ensure!(
-        algorithm(&mut algorithms)? == SHA256 && algorithms.is_empty(),
+        matches!(signed.digest_algorithms.as_slice(), [algorithm] if is_algorithm(algorithm, ID_SHA256)),
         "CMS requires SHA-256"
     );
-    let content = encapsulated(&mut signed)?;
+    let bytes = content(signed)?;
     ensure!(
-        matches!(
-            (mode, &content),
-            (Mode::Attached, Some(_)) | (Mode::Detached, None)
-        ),
+        bytes.is_some() == attached,
         "unexpected CMS attached or detached content"
     );
-    let mut certificates = field(&mut signed, 0xa0)?;
+    let certificates = signed
+        .certificates
+        .as_ref()
+        .context("CMS signer certificate is not embedded")?;
     ensure!(
         !certificates.is_empty(),
         "CMS signer certificate is not embedded"
     );
-    if matches!(mode, Mode::Attached) {
-        manifest_size(content.context("CMS manifest content must be attached")?)?;
-        field(&mut certificates, 0x30)?;
-        ensure!(
-            certificates.is_empty(),
-            "CMS manifest requires one certificate"
-        );
+    if let Some(bytes) = bytes {
+        manifest_size(bytes)?;
+        let [CertificateChoices::Certificate(cert)] = certificates.as_slice() else {
+            anyhow::bail!("CMS manifest requires one certificate");
+        };
+        public_key(cert)?;
     }
-    let mut signers = field(&mut signed, 0x31)?;
-    ensure!(signed.is_empty(), "unsupported CMS fields");
-    let mut signer = field(&mut signers, 0x30)?;
-    ensure!(signers.is_empty(), "CMS requires one signer");
+    ensure!(signed.crls.is_none(), "unsupported CMS fields");
+    let [signer] = signed.signer_infos.0.as_slice() else {
+        anyhow::bail!("CMS requires one signer");
+    };
     ensure!(
-        field(&mut signer, 2)? == [1],
+        signer.version == CmsVersion::V1
+            && matches!(signer.sid, SignerIdentifier::IssuerAndSerialNumber(_)),
         "unsupported CMS signer version"
     );
-    field(&mut signer, 0x30)?;
     ensure!(
-        algorithm(&mut signer)? == SHA256,
+        is_algorithm(&signer.digest_alg, ID_SHA256),
         "CMS signer requires SHA-256"
     );
-    let signature_algorithm = algorithm(&mut signer)?;
     ensure!(
-        signature_algorithm == [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1],
+        is_algorithm(&signer.signature_algorithm, ID_RSA),
         "unsupported CMS signing profile"
     );
     ensure!(
-        field(&mut signer, 4)?.len() == 384 && signer.is_empty(),
+        signer.signature.as_bytes().len() == RSA_BYTES
+            && signer.signed_attrs.is_none()
+            && signer.unsigned_attrs.is_none(),
         "unsupported CMS signature length or attributes"
     );
-    let pkcs7 = parse(der)?;
-    if matches!(mode, Mode::Attached) {
-        let certificates = pkcs7
-            .signed()
-            .and_then(|signed| signed.certificates())
-            .context("CMS signer certificate is not embedded")?;
-        profile(&certificates[0])?;
-    }
+    Ok(signer)
+}
+
+#[cfg(test)]
+fn validate(der: &[u8]) -> Result<()> {
+    checked_profile(&parse(der)?, false)?;
     Ok(())
 }
 
-pub(crate) fn embedded(der: &[u8]) -> Result<Vec<X509>> {
-    let mut signed = signed_data(der)?;
-    field(&mut signed, 2)?;
-    field(&mut signed, 0x31)?;
-    let mode = if encapsulated(&mut signed)?.is_some() {
-        Mode::Attached
-    } else {
-        Mode::Detached
-    };
-    validate_profile(der, mode)?;
-    let pkcs7 = parse(der)?;
-    let certificates = pkcs7
-        .signed()
-        .and_then(|signed| signed.certificates())
+pub(crate) fn embedded(der: &[u8]) -> Result<Vec<Certificate>> {
+    let signed = parse(der)?;
+    checked_profile(&signed, content(&signed)?.is_some())?;
+    let certificates = signed
+        .certificates
         .context("CMS has no embedded certificate")?;
-    Ok(certificates
-        .iter()
-        .map(|certificate| certificate.to_owned())
-        .collect())
+    certificates
+        .into_iter()
+        .map(|choice| match choice {
+            CertificateChoices::Certificate(cert) => Ok(cert),
+            _ => anyhow::bail!("unsupported CMS certificate type"),
+        })
+        .collect()
 }
 
-pub(crate) fn fingerprint(certificate: &X509Ref) -> Result<String> {
-    Ok(hex(&certificate.digest(MessageDigest::sha256())?))
+pub(crate) fn fingerprint(certificate: &Certificate) -> Result<String> {
+    Ok(hex(
+        digest::digest(&digest::SHA256, &certificate.to_der()?).as_ref()
+    ))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn profile(certificate: &X509Ref) -> Result<()> {
-    let key = certificate.public_key()?;
+fn public_key(certificate: &Certificate) -> Result<&[u8]> {
+    #[derive(der::Sequence)]
+    struct RsaPublicKey<'a> {
+        modulus: der::asn1::UintRef<'a>,
+        exponent: der::asn1::UintRef<'a>,
+    }
+
+    let spki = certificate.tbs_certificate().subject_public_key_info();
     ensure!(
-        key.bits() == 3072 && key.rsa().is_ok(),
+        is_algorithm(&spki.algorithm, ID_RSA),
         "signatures require an RSA-3072 certificate"
     );
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn sign(
-    content: &[u8],
-    key: &PKeyRef<Private>,
-    certificate: &X509Ref,
-) -> Result<Vec<u8>> {
-    sign_content(content, key, certificate, Mode::Detached)
+    let bytes = spki
+        .subject_public_key
+        .as_bytes()
+        .context("invalid RSA public key")?;
+    let rsa = RsaPublicKey::from_der(bytes)?;
+    let modulus = rsa.modulus.as_bytes();
+    ensure!(
+        modulus.len() == RSA_BYTES && modulus[0] & 0x80 != 0,
+        "signatures require an RSA-3072 certificate"
+    );
+    Ok(bytes)
 }
 
 pub(crate) fn sign_manifest(
     content: &[u8],
-    key: &PKeyRef<Private>,
-    certificate: &X509Ref,
+    key: &SigningKey,
+    certificate: &Certificate,
 ) -> Result<Vec<u8>> {
     manifest_size(content)?;
-    sign_content(content, key, certificate, Mode::Attached)
+    sign_content(content, key, certificate, true)
 }
 
 fn sign_content(
     content: &[u8],
-    key: &PKeyRef<Private>,
-    certificate: &X509Ref,
-    mode: Mode,
+    key: &SigningKey,
+    certificate: &Certificate,
+    attached: bool,
 ) -> Result<Vec<u8>> {
-    profile(certificate)?;
     ensure!(
-        certificate.public_key()?.public_eq(key),
+        public_key(certificate)? == key.0.public().as_ref(),
         "signing key does not match certificate"
     );
-    let certificates = Stack::new()?;
-    let mut flags = Pkcs7Flags::NOATTR | Pkcs7Flags::BINARY;
-    if matches!(mode, Mode::Detached) {
-        flags |= Pkcs7Flags::DETACHED;
+    let mut signature = vec![0; RSA_BYTES];
+    key.0
+        .sign(
+            &signature::RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            content,
+            &mut signature,
+        )
+        .map_err(|_| anyhow::anyhow!("create RSA signature"))?;
+    let digest = AlgorithmIdentifierOwned {
+        oid: ID_SHA256,
+        parameters: Some(Any::null()),
+    };
+    let signed = SignedData {
+        version: CmsVersion::V1,
+        digest_algorithms: [digest.clone()].try_into()?,
+        encap_content_info: EncapsulatedContentInfo {
+            econtent_type: ID_DATA,
+            econtent: attached
+                .then(|| Any::new(Tag::OctetString, content))
+                .transpose()?,
+        },
+        certificates: Some(vec![CertificateChoices::Certificate(certificate.clone())]),
+        crls: None,
+        signer_infos: SignerInfos(
+            [SignerInfo {
+                version: CmsVersion::V1,
+                sid: issuer_and_serial(certificate),
+                digest_alg: digest,
+                signed_attrs: None,
+                signature_algorithm: AlgorithmIdentifierOwned {
+                    oid: ID_RSA,
+                    parameters: Some(Any::null()),
+                },
+                signature: OctetString::new(signature)?,
+                unsigned_attrs: None,
+            }]
+            .try_into()?,
+        ),
+    };
+    Ok(ContentInfo {
+        content_type: ID_SIGNED_DATA,
+        content: Any::encode_from(&signed)?,
     }
-    let signature = Pkcs7::sign(certificate, key, &certificates, content, flags)?.to_der()?;
-    validate_profile(&signature, mode)?;
-    Ok(signature)
+    .to_der()?)
 }
 
 pub(crate) fn verify(
     content: &[u8],
     der: &[u8],
-    trusted: &[X509],
+    trusted: &[Certificate],
     kind: ComponentType,
 ) -> Result<String> {
-    validate(der)?;
-    verify_content(Some(content), der, trusted, kind)
+    verify_content(content, der, trusted, kind, false)
 }
 
 pub(crate) fn verify_manifest(
     content: &[u8],
     der: &[u8],
-    trusted: &[X509],
+    trusted: &[Certificate],
     kind: ComponentType,
 ) -> Result<String> {
-    ensure!(manifest(der)? == content, "CMS manifest content mismatch");
-    validate_profile(der, Mode::Attached)?;
-    verify_content(None, der, trusted, kind)
+    verify_content(content, der, trusted, kind, true)
 }
 
 fn verify_content(
-    content: Option<&[u8]>,
+    bytes: &[u8],
     der: &[u8],
-    trusted: &[X509],
+    trusted: &[Certificate],
     kind: ComponentType,
+    attached: bool,
 ) -> Result<String> {
-    let embedded = embedded(der)?;
-    for certificate in trusted {
-        if profile(certificate).is_err() {
+    let signed = parse(der)?;
+    let signer = checked_profile(&signed, attached)?;
+    ensure!(
+        !attached || content(&signed)? == Some(bytes),
+        "CMS manifest content mismatch"
+    );
+    for certificate in signer_certificates(&signed, signer) {
+        if !trusted.contains(certificate) {
             continue;
         }
-        let fingerprint = fingerprint(certificate)?;
-        if !embedded
-            .iter()
-            .any(|embedded| self::fingerprint(embedded).is_ok_and(|value| value == fingerprint))
-        {
-            continue;
-        }
-        let mut certificates = Stack::new()?;
-        certificates.push(certificate.clone())?;
-        let mut cms = CmsContentInfo::from_der(der)?;
-        if cms
-            .verify(
-                Some(&certificates),
-                None,
-                content,
-                None,
-                CMSOptions::NOINTERN | CMSOptions::NO_SIGNER_CERT_VERIFY | CMSOptions::BINARY,
-            )
-            .is_ok()
-        {
-            return Ok(fingerprint);
+        if let Ok(key) = public_key(certificate) {
+            if signature::UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, key)
+                .verify(bytes, signer.signature.as_bytes())
+                .is_ok()
+            {
+                return fingerprint(certificate);
+            }
         }
     }
     anyhow::bail!("CMS signature has no valid trusted {:?} signer", kind)
@@ -332,11 +347,100 @@ pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use super::fixtures;
+
+    fn sign(
+        content: &[u8],
+        key: &PKey<openssl::pkey::Private>,
+        certificate: &X509,
+    ) -> Result<Vec<u8>> {
+        super::sign_content(
+            content,
+            &SigningKey::from_pem(&key.private_key_to_pem_pkcs8()?)?,
+            &fixtures::tpk_cert(certificate),
+            false,
+        )
+    }
+
+    fn sign_manifest(
+        content: &[u8],
+        key: &PKey<openssl::pkey::Private>,
+        certificate: &X509,
+    ) -> Result<Vec<u8>> {
+        super::sign_manifest(
+            content,
+            &SigningKey::from_pem(&key.private_key_to_pem_pkcs8()?)?,
+            &fixtures::tpk_cert(certificate),
+        )
+    }
+
+    fn verify(content: &[u8], der: &[u8], trusted: &[X509], kind: ComponentType) -> Result<String> {
+        super::verify(
+            content,
+            der,
+            &trusted.iter().map(fixtures::tpk_cert).collect::<Vec<_>>(),
+            kind,
+        )
+    }
+
+    fn verify_manifest(
+        content: &[u8],
+        der: &[u8],
+        trusted: &[X509],
+        kind: ComponentType,
+    ) -> Result<String> {
+        super::verify_manifest(
+            content,
+            der,
+            &trusted.iter().map(fixtures::tpk_cert).collect::<Vec<_>>(),
+            kind,
+        )
+    }
+
+    fn fingerprint(certificate: &X509) -> Result<String> {
+        super::fingerprint(&fixtures::tpk_cert(certificate))
+    }
+
+    const SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2];
+    const SHA256: &[u8] = &[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1];
+
+    fn field<'a>(input: &mut &'a [u8], tag: u8) -> Result<&'a [u8]> {
+        use der::Reader;
+        let mut reader = der::SliceReader::new(input)?;
+        let field = der::AnyRef::decode(&mut reader)?;
+        ensure!(
+            field.tag() == Tag::from_der(&[tag])?,
+            "unexpected CMS field"
+        );
+        *input = &input[usize::try_from(reader.position())?..];
+        Ok(field.value())
+    }
+
+    fn signed_data(der: &[u8]) -> Result<&[u8]> {
+        let mut bytes = der;
+        let mut content = field(&mut bytes, 0x30)?;
+        ensure!(bytes.is_empty(), "trailing CMS data");
+        ensure!(
+            field(&mut content, 6)? == SIGNED_DATA,
+            "CMS is not SignedData"
+        );
+        let mut explicit = field(&mut content, 0xa0)?;
+        ensure!(content.is_empty(), "unexpected CMS content");
+        let signed = field(&mut explicit, 0x30)?;
+        ensure!(explicit.is_empty(), "unexpected CMS SignedData");
+        Ok(signed)
+    }
+
     use openssl::{
+        cms::{CMSOptions, CmsContentInfo},
         ec::{EcGroup, EcKey},
         nid::Nid,
+        pkcs7::{Pkcs7, Pkcs7Flags},
         pkey::PKey,
         rsa::Rsa,
+        stack::Stack,
+        x509::X509,
     };
 
     #[test]
@@ -535,17 +639,10 @@ mod tests {
     }
 
     fn der_field(tag: u8, content: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![tag];
-        if content.len() < 128 {
-            bytes.push(content.len() as u8);
-        } else {
-            let length = content.len().to_be_bytes();
-            let length = &length[length.iter().position(|byte| *byte != 0).unwrap()..];
-            bytes.push(0x80 | length.len() as u8);
-            bytes.extend_from_slice(length);
-        }
-        bytes.extend_from_slice(content);
-        bytes
+        Any::new(Tag::from_der(&[tag]).unwrap(), content)
+            .unwrap()
+            .to_der()
+            .unwrap()
     }
 
     #[test]

@@ -1,7 +1,7 @@
+use crate::tpk::Certificate;
 use crate::tpk::{cms::hex, validate_digest, Architecture, Component, ComponentType};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use openssl::x509::X509;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
@@ -261,11 +261,11 @@ impl Image {
         Ok(())
     }
 
-    pub fn embedded_certificates(&self) -> Result<Vec<X509>> {
+    pub fn embedded_certificates(&self) -> Result<Vec<Certificate>> {
         crate::tpk::cms::embedded(&self.signature.der()?)
     }
 
-    pub fn verify_signature(&self, trusted: &[X509], kind: ComponentType) -> Result<()> {
+    pub fn verify_signature(&self, trusted: &[Certificate], kind: ComponentType) -> Result<()> {
         let trusted = trusted
             .iter()
             .filter(|certificate| {
@@ -341,10 +341,13 @@ pub fn verify_verity_sized(
     );
     let salt = &hash[88..88 + salt_size];
     let digest = |bytes: &[u8]| {
-        let mut sha = openssl::sha::Sha256::new();
+        let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
         sha.update(salt);
         sha.update(bytes);
-        sha.finish()
+        *sha.finish()
+            .as_ref()
+            .first_chunk::<32>()
+            .expect("SHA-256 digest length")
     };
     let mut buffer = vec![0; data_block];
     let mut level = Vec::new();

@@ -48,6 +48,7 @@ let
     );
   rustShell = craneLib.devShell {
     inputsFrom = [ teka ];
+    buildInputs = [ pkgs.openssl ];
     packages =
       with pkgs;
       [
@@ -58,6 +59,7 @@ let
         deadnix
         nix-output-monitor
         openssl
+        pkg-config
         osslsigncode
       ]
       ++ lib.optionals stdenv.hostPlatform.isLinux [

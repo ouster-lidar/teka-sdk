@@ -1,9 +1,6 @@
+use crate::tpk::{Certificate, SigningKey};
 use crate::tpk::{FileDescriptor, Manifest, Member, MAX_MANIFEST, MAX_MEMBER};
 use anyhow::{ensure, Context, Result};
-use openssl::{
-    pkey::{PKeyRef, Private},
-    x509::X509Ref,
-};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -236,8 +233,8 @@ pub(crate) fn pack(
     bytes: &[u8],
     files: &BTreeMap<String, PathBuf>,
     level: i32,
-    private_key: &PKeyRef<Private>,
-    certificate: &X509Ref,
+    private_key: &SigningKey,
+    certificate: &Certificate,
 ) -> Result<()> {
     ensure!(
         (1..=crate::tpk::MAX_ZSTD_LEVEL).contains(&level),

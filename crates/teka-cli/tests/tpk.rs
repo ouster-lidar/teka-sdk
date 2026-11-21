@@ -54,6 +54,16 @@ fn pack_zstd_encodes_and_verifies() {
         "ultra levels exceed the decoder window"
     );
     assert!(pack(&dir.path().join("low.tpk"), "1"));
+    fs::write(
+        &key,
+        common::signing(false)
+            .0
+            .rsa()
+            .unwrap()
+            .private_key_to_pem()
+            .unwrap(),
+    )
+    .unwrap();
     let output = dir.path().join("app.tpk");
     assert!(pack(&output, "19"));
     let mut file = fs::File::open(&output).unwrap();
@@ -277,14 +287,8 @@ fn trusted_http_streams_third_member_and_rejects_incomplete_transport() {
         components,
     };
     let mut bytes = Vec::new();
-    teka::tpk::pack(
-        &mut bytes,
-        &manifest,
-        &files,
-        common::signing(false).0,
-        common::signing(false).1,
-    )
-    .unwrap();
+    let (key, certificate) = common::tpk_signing(false);
+    teka::tpk::pack(&mut bytes, &manifest, &files, &key, &certificate).unwrap();
     let package = teka::tpk::read(&mut std::io::Cursor::new(&bytes)).unwrap();
     assert!(package.members[0].size > payloads[0].len() as u64);
     assert!(package.members[1].size < payloads[1].len() as u64);
@@ -458,13 +462,14 @@ fn inspect_groups_verification_and_publisher_trust() {
         "image":{"path":"demo.raw"}
     }]});
     let package = dir.join("demo.tpk");
+    let (new_key, new_cert) = common::tpk_signing(false);
     teka::tpk::pack_manifest(
         &mut fs::File::create(&package).unwrap(),
         &serde_json::to_vec(&draft).unwrap(),
         &std::collections::BTreeMap::from([("demo.raw".into(), image)]),
         9,
-        key,
-        certificate,
+        &new_key,
+        &new_cert,
     )
     .unwrap();
     let parsed = teka::tpk::read(&mut fs::File::open(&package).unwrap()).unwrap();

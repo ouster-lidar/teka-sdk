@@ -9,21 +9,49 @@ mod zstd_member;
 pub use stream::stream;
 
 use anyhow::{ensure, Context, Result};
-use openssl::{
-    pkey::{PKeyRef, Private},
-    x509::X509Ref,
-};
+use der::Decode;
+use rustls_pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
+pub use x509_cert::Certificate;
+use zeroize::Zeroizing;
 
 pub const MAX_MANIFEST: u64 = 64 * 1024;
 pub const MAX_SIGNATURE: u64 = 64 * 1024;
 pub const MAX_ARCHIVE: u64 = 64 * 1024 * 1024 * 1024;
 pub const MAX_MEMBER: u64 = 8 * 1024 * 1024 * 1024 - 1;
+
+/// An RSA private key for signing TPK manifests.
+pub struct SigningKey(ring::signature::RsaKeyPair);
+
+impl SigningKey {
+    /// Load an unencrypted PKCS#1 or PKCS#8 PEM private key.
+    pub fn from_pem(pem: &[u8]) -> Result<Self> {
+        let key = Zeroizing::new(PrivateKeyDer::from_pem_slice(pem)?);
+        let key = match &*key {
+            PrivateKeyDer::Pkcs1(key) => {
+                ring::signature::RsaKeyPair::from_der(key.secret_pkcs1_der())
+            }
+            PrivateKeyDer::Pkcs8(key) => {
+                ring::signature::RsaKeyPair::from_pkcs8(key.secret_pkcs8_der())
+            }
+            _ => anyhow::bail!("unsupported RSA private key encoding"),
+        }
+        .map_err(|error| anyhow::anyhow!("invalid RSA private key: {error}"))?;
+        Ok(Self(key))
+    }
+}
+
+/// Load the first certificate in a PEM file.
+pub fn certificate_from_pem(pem: &[u8]) -> Result<Certificate> {
+    Ok(Certificate::from_der(
+        CertificateDer::from_pem_slice(pem)?.as_ref(),
+    )?)
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Architecture {
@@ -463,8 +491,8 @@ pub fn pack(
     writer: &mut impl Write,
     manifest: &Manifest,
     files: &BTreeMap<String, PathBuf>,
-    private_key: &PKeyRef<Private>,
-    certificate: &X509Ref,
+    private_key: &SigningKey,
+    certificate: &Certificate,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(manifest)?;
     zstd_member::pack(
@@ -482,8 +510,8 @@ pub fn pack_manifest(
     bytes: &[u8],
     files: &BTreeMap<String, PathBuf>,
     level: i32,
-    private_key: &PKeyRef<Private>,
-    certificate: &X509Ref,
+    private_key: &SigningKey,
+    certificate: &Certificate,
 ) -> Result<()> {
     zstd_member::pack(writer, bytes, files, level, private_key, certificate)
 }

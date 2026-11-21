@@ -34,7 +34,7 @@ fn authenticate_before_any_payload_access() {
     let package = teka::tpk::read(&mut Cursor::new(&bytes)).unwrap();
     let (wrong, _) = common::signer();
     let wrong_trust = teka::tpk::verify::Certificates {
-        app: vec![wrong],
+        app: vec![common::tpk_cert(&wrong)],
         os: vec![],
     };
     let error =
@@ -93,8 +93,8 @@ fn compressed_payload_is_a_snapshot() {
         &serde_json::to_vec(&draft).unwrap(),
         &BTreeMap::from([("demo.raw".into(), source.clone())]),
         9,
-        &key,
-        &certificate,
+        &common::tpk_key(&key),
+        &common::tpk_cert(&certificate),
     )
     .unwrap();
     assert!(output.changed);
@@ -130,8 +130,8 @@ fn finalized_manifest_must_still_fit_the_metadata_limit() {
         &bytes,
         &BTreeMap::from([("demo.raw".into(), source)]),
         9,
-        &key,
-        &certificate,
+        &common::tpk_key(&key),
+        &common::tpk_cert(&certificate),
     )
     .unwrap_err();
     assert!(error.to_string().contains("manifest exceeds limit"));

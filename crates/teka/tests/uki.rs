@@ -2,15 +2,15 @@
 #![forbid(unsafe_code)]
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use openssl::x509::X509;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
 use teka::tpk::{
+    certificate_from_pem,
     uki::{verify, verify_component},
-    Architecture, Component, ComponentType, FileDescriptor,
+    Architecture, Certificate, Component, ComponentType, FileDescriptor,
 };
 
 const ROOT_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -31,7 +31,7 @@ fn unsigned_uki(cmdline: &str, osrel: &str) -> Vec<u8> {
     bytes
 }
 
-fn certificate(directory: &Path, bits: u32) -> X509 {
+fn certificate(directory: &Path, bits: u32) -> Certificate {
     let key = directory.join("key.pem");
     let cert = directory.join("cert.pem");
     assert!(Command::new("openssl")
@@ -53,7 +53,7 @@ fn certificate(directory: &Path, bits: u32) -> X509 {
         .status()
         .unwrap()
         .success());
-    X509::from_pem(&fs::read(cert).unwrap()).unwrap()
+    certificate_from_pem(&fs::read(cert).unwrap()).unwrap()
 }
 
 fn sign_osrel(directory: &Path, cmdline: &str, osrel: &str) -> PathBuf {
@@ -127,7 +127,9 @@ fn uki_verification() {
     component.version = "2+build".into();
     assert!(verify_component(&path, trust, &component, Architecture::X86_64).is_err());
     let osslsigncode = || {
-        let fingerprint: String = trusted
+        let cert = fs::read(directory.path().join("cert.pem")).unwrap();
+        let fingerprint: String = openssl::x509::X509::from_pem(&cert)
+            .unwrap()
             .digest(openssl::hash::MessageDigest::sha256())
             .unwrap()
             .iter()

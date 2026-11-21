@@ -1,5 +1,8 @@
 //! Teka SDK for application runtimes, device clients, and signed TPK packages.
 
+#[cfg(all(test, feature = "tpk"))]
+extern crate self as teka;
+
 #[cfg(feature = "app")]
 pub mod app;
 #[cfg(feature = "client")]

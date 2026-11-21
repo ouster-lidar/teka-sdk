@@ -30,10 +30,11 @@ See [runner usage](teka-runner.md) for lifecycle and resource behavior.
 
 ## Build requirements
 
-- Linux and Apple Silicon macOS are supported; Rust 1.95 or newer is required.
-- The `tpk` feature requires a C compiler, `pkg-config` and OpenSSL development headers/libraries. Cargo builds the compression dependencies from source.
-- Native image verification may invoke `sbverify` (Linux) or `osslsigncode` (macOS); install the verifier on `PATH`.
-- The blocking device client uses Rustls for HTTPS and keeps session cookies in memory.
-- Nix development and release checks run from the repository root with `nix develop -c cargo …`.
+- The `tpk` feature requires a C toolchain and uses RustCrypto and ring for cryptography.
+- To verify UKIs, put `sbverify` (Linux) or `osslsigncode` (macOS) on `PATH`.
+
+## Interoperability tests
+
+- The TPK interoperability tests require OpenSSL development headers and libraries.
 
 Licensed under BSD-3-Clause; see [LICENSE](LICENSE).

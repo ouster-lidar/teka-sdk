@@ -2,6 +2,8 @@
   lib,
   stdenv,
   craneLib,
+  openssl,
+  pkg-config,
   python3,
 }:
 let
@@ -16,12 +18,14 @@ let
     doCheck = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
     RUSTFLAGS = "-Dwarnings";
   };
-  cargoArtifacts = craneLib.buildDepsOnly common;
+  cargoArtifacts = craneLib.buildDepsOnly (common // { doCheck = false; });
 in
 craneLib.buildPackage (
   common
   // {
     inherit cargoArtifacts;
+    checkInputs = [ openssl ];
+    nativeCheckInputs = [ pkg-config ];
     postCheck = lib.optionalString common.doCheck ''
       TEKA_RUNNER="$PWD/target/${stdenv.hostPlatform.rust.rustcTarget}/release/teka-runner" \
         ${python3}/bin/python3 crates/teka/tests/resource_process.py

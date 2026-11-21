@@ -69,12 +69,13 @@ fn app_package(dir: &Path, name: &str, arch: Architecture, apps: &[&str]) -> std
         components,
     };
     let path = dir.join(name);
+    let (key, certificate) = common::tpk_signing(false);
     teka::tpk::pack(
         &mut fs::File::create(&path).unwrap(),
         &manifest,
         &files,
-        common::signing(false).0,
-        common::signing(false).1,
+        &key,
+        &certificate,
     )
     .unwrap();
     path
@@ -101,12 +102,13 @@ fn os_package(dir: &Path, name: &str, arch: Architecture) -> std::path::PathBuf 
         }],
     };
     let path = dir.join(name);
+    let (key, certificate) = common::tpk_signing(true);
     teka::tpk::pack(
         &mut fs::File::create(&path).unwrap(),
         &manifest,
         &BTreeMap::from([("os.raw".into(), image), ("os.efi".into(), uki)]),
-        common::signing(true).0,
-        common::signing(true).1,
+        &key,
+        &certificate,
     )
     .unwrap();
     path
