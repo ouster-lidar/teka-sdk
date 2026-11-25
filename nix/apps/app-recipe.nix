@@ -41,6 +41,11 @@ let
         default = [ ];
         description = "Package outputs to copy into the image root.";
       };
+      trimPackages = mkOption {
+        type = types.listOf types.package;
+        default = [ ];
+        description = "Runtime packages whose image-only exclusions to apply. A nonempty list also excludes manuals and build metadata.";
+      };
     };
   };
   config =
@@ -85,4 +90,10 @@ assert lib.assertMsg (displayCount <= 1) "Expected at most one display service";
 buildImage {
   inherit units;
   inherit (image) packages;
+  excludeStorePaths =
+    lib.optionals (image.trimPackages != [ ]) [
+      "[^/]+/share/(man|info|gtk-doc)"
+      "[^/]+/(include|(lib|share)/(cmake|pkgconfig))"
+    ]
+    ++ lib.concatMap (package: package.imageExcludePaths) image.trimPackages;
 }

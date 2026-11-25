@@ -38,6 +38,7 @@ let
     {
       units,
       packages ? [ ],
+      excludeStorePaths ? [ ],
     }:
     let
       unitDir = "usr/lib/systemd/system";
@@ -110,6 +111,14 @@ let
       '';
       # Scan the installed files so copied package outputs do not also ship as store paths.
       closureDrv = closureInfo { rootPaths = [ root ]; };
+      pruneStore = lib.optionalString (excludeStorePaths != [ ]) (
+        "\n"
+        + ''
+          find tree/nix/store -regextype posix-extended -mindepth 1 \
+            -regex ${lib.escapeShellArg "tree/nix/store/(${lib.concatStringsSep "|" excludeStorePaths})"} \
+            -prune -exec rm -rf -- {} +
+        ''
+      );
     in
 
     assert lib.assertMsg stdenv.buildPlatform.isLinux
@@ -143,7 +152,7 @@ let
         done < ${closureDrv}/store-paths
         # systemd ships demo units that slow down the host's image scan.
         chmod -R u+w tree/nix/store
-        find tree/nix/store -type d -path '*/example/systemd/system' -exec rm -rf {} +
+        find tree/nix/store -type d -path '*/example/systemd/system' -exec rm -rf {} +${pruneStore}
 
         ${signedDdi {
           inherit architecture;
