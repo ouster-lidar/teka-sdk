@@ -23,17 +23,11 @@ macro_rules! declare_app_runtime {
         pub mod app_runtime {
             pub const APP_ID: &str = $id;
 
-            pub fn app_base_url() -> String {
-                $crate::app::runtime::app_base_url()
-            }
-
-            pub fn sensors_list_url() -> Option<String> {
-                $crate::app::runtime::sensors_list_url()
-            }
-
-            pub fn dhcp_leases_url() -> Option<String> {
-                $crate::app::runtime::dhcp_leases_url()
-            }
+            pub use $crate::app::runtime::{
+                app_base_url, dhcp_leases_url, notify_ready as notify_systemd_ready,
+                resource_availability, sensors_list_url,
+            };
+            pub use $crate::app::startup::wait_terminate_signal as wait_shutdown;
 
             /// `None` → poll MC and `POST …/activate` with `{}` (see `devres` tests).
             pub fn resolve_bind(
@@ -52,10 +46,6 @@ macro_rules! declare_app_runtime {
                 $crate::app::startup::bind_http_listener(bind, APP_ID).await
             }
 
-            pub fn notify_systemd_ready() {
-                $crate::app::runtime::notify_ready();
-            }
-
             pub fn sync_udp_ports(ports: &[u16]) -> Result<(), String> {
                 $crate::app::runtime::sync_udp_ports(APP_ID, ports)
             }
@@ -70,12 +60,6 @@ macro_rules! declare_app_runtime {
                 $crate::app::runtime::sync_nftables(APP_ID, leases)
             }
 
-            pub fn resource_availability(
-            ) -> $crate::__tokio::sync::watch::Receiver<$crate::app::runtime::ResourceAvailability>
-            {
-                $crate::app::runtime::resource_availability()
-            }
-
             pub fn release() {
                 if let Err(error) = $crate::app::runtime::stop_and_release(APP_ID) {
                     eprintln!("app-runtime: {error}");
@@ -84,10 +68,6 @@ macro_rules! declare_app_runtime {
 
             pub async fn release_async() {
                 let _ = $crate::__tokio::task::spawn_blocking(release).await;
-            }
-
-            pub async fn wait_shutdown() {
-                $crate::app::startup::wait_terminate_signal().await;
             }
         }
     };
