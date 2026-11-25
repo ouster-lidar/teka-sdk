@@ -46,20 +46,18 @@ fn exit_with_status(status: ExitStatus) -> ! {
 
 fn main_result() -> io::Result<ExitStatus> {
     let mut args = std::env::args_os().skip(1);
-    let id = args
-        .next()
-        .and_then(|v| v.into_string().ok())
-        .ok_or_else(usage)?;
-    let proto = args
-        .next()
-        .and_then(|v| v.into_string().ok())
-        .filter(|v| v == "tcp" || v == "udp")
-        .ok_or_else(usage)?;
-    let range = args
-        .next()
-        .and_then(|v| v.into_string().ok())
-        .ok_or_else(usage)?;
-    let ports = ports(&range)?;
+    let mut next_string = || {
+        args.next()
+            .and_then(|arg| arg.into_string().ok())
+            .ok_or_else(usage)
+    };
+    let id = next_string()?;
+    let sync_ports = match next_string()?.as_str() {
+        "tcp" => runtime::sync_tcp_ports,
+        "udp" => runtime::sync_udp_ports,
+        _ => return Err(usage()),
+    };
+    let ports = ports(&next_string()?)?;
     let program = args.next().ok_or_else(usage)?;
     std::env::set_var("APP_ID", &id);
     let executor = tokio::runtime::Builder::new_multi_thread()
@@ -71,10 +69,7 @@ fn main_result() -> io::Result<ExitStatus> {
         let acquire_id = id.clone();
         let acquire = tokio::task::spawn_blocking(move || {
             runtime::activate_resources(&acquire_id)?;
-            match proto.as_str() {
-                "tcp" => runtime::sync_tcp_ports(&acquire_id, &ports),
-                _ => runtime::sync_udp_ports(&acquire_id, &ports),
-            }
+            sync_ports(&acquire_id, &ports)
         });
         tokio::select! {
             biased;
@@ -84,22 +79,13 @@ fn main_result() -> io::Result<ExitStatus> {
         }
         let mut availability = runtime::resource_availability();
         runtime::start_supervisor().map_err(io::Error::other)?;
-        let registered = async {
-            loop {
-                if matches!(
-                    *availability.borrow_and_update(),
-                    ResourceAvailability::Available
-                ) {
-                    return Ok::<_, io::Error>(());
-                }
-                availability.changed().await.map_err(io::Error::other)?;
-            }
-        };
         tokio::select! {
             biased;
             _ = terminate.recv() => return Ok(ExitStatus::from_raw(libc::SIGTERM)),
             _ = interrupt.recv() => return Ok(ExitStatus::from_raw(libc::SIGINT)),
-            result = registered => result?,
+            result = availability.wait_for(|state| *state == ResourceAvailability::Available) => {
+                result.map_err(io::Error::other)?;
+            }
         }
         let mut child = Command::new(program)
             .args(args)
@@ -116,15 +102,14 @@ fn main_result() -> io::Result<ExitStatus> {
         );
         runtime::notify_ready();
         let resource_loss = async {
-            loop {
-                availability.changed().await.map_err(io::Error::other)?;
-                let state = availability.borrow_and_update().clone();
-                if state != ResourceAvailability::Available {
-                    return Err(io::Error::other(format!(
-                        "runtime resources unavailable: {state:?}"
-                    )));
-                }
-            }
+            let state = availability
+                .wait_for(|state| *state != ResourceAvailability::Available)
+                .await
+                .map_err(io::Error::other)?;
+            Err(io::Error::other(format!(
+                "runtime resources unavailable: {:?}",
+                *state
+            )))
         };
         let (observed, shutdown_signal) = tokio::select! {
             status = child.wait() => (Some(status), Signal::TERM),
