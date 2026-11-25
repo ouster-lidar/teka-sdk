@@ -7,8 +7,7 @@
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
 struct ActivateResponse {
@@ -18,7 +17,7 @@ struct ActivateResponse {
     error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct HttpListen {
     host: String,
     port: u16,
@@ -29,15 +28,9 @@ struct HttpListen {
 /// The host accepts an empty body for compatibility, but every client
 /// must send at least `{}` so `Content-Type: application/json` is always set.
 #[derive(Debug, Serialize)]
-pub(crate) struct ActivateRequest {
+struct ActivateRequest {
     #[serde(rename = "httpListen", skip_serializing_if = "Option::is_none")]
-    http_listen: Option<ActivateListen>,
-}
-
-#[derive(Debug, Serialize)]
-struct ActivateListen {
-    host: String,
-    port: u16,
+    http_listen: Option<HttpListen>,
 }
 
 #[derive(Serialize)]
@@ -91,37 +84,9 @@ pub(crate) struct NftablesBody<'a> {
     pub leases: &'a [NftablesLease],
 }
 
-pub(crate) fn nftables_url(base_url: &str, app_id: &str) -> String {
+pub(crate) fn runtime_url(base_url: &str, app_id: &str, resource: &str) -> String {
     format!(
-        "{}/api/v1/manager/runtime/{app_id}/nftables",
-        base_url.trim_end_matches('/')
-    )
-}
-
-pub(crate) fn activate_url(base_url: &str, app_id: &str) -> String {
-    format!(
-        "{}/api/v1/manager/runtime/{app_id}/activate",
-        base_url.trim_end_matches('/')
-    )
-}
-
-pub(crate) fn register_url(base_url: &str, app_id: &str) -> String {
-    format!(
-        "{}/api/v1/manager/runtime/{app_id}/register",
-        base_url.trim_end_matches('/')
-    )
-}
-
-pub(crate) fn ports_url(base_url: &str, app_id: &str) -> String {
-    format!(
-        "{}/api/v1/manager/runtime/{app_id}/ports",
-        base_url.trim_end_matches('/')
-    )
-}
-
-pub(crate) fn release_url(base_url: &str, app_id: &str) -> String {
-    format!(
-        "{}/api/v1/manager/runtime/{app_id}/release",
+        "{}/api/v1/manager/runtime/{app_id}/{resource}",
         base_url.trim_end_matches('/')
     )
 }
@@ -131,31 +96,10 @@ pub(crate) fn post_activate(
     base_url: &str,
     app_id: &str,
     hint: Option<SocketAddr>,
-) -> Result<SocketAddr, String> {
-    post_activate_response(client, base_url, app_id, hint)?
-        .ok_or_else(|| "activate missing httpListen".to_string())
-}
-
-pub(crate) fn post_activate_resources(
-    client: &reqwest::blocking::Client,
-    base_url: &str,
-    app_id: &str,
-) -> Result<(), String> {
-    if post_activate_response(client, base_url, app_id, None)?.is_some() {
-        return Err("resource-only activation returned httpListen".into());
-    }
-    Ok(())
-}
-
-fn post_activate_response(
-    client: &reqwest::blocking::Client,
-    base_url: &str,
-    app_id: &str,
-    hint: Option<SocketAddr>,
 ) -> Result<Option<SocketAddr>, String> {
-    let url = activate_url(base_url, app_id);
+    let url = runtime_url(base_url, app_id, "activate");
     let request = ActivateRequest {
-        http_listen: hint.map(|a| ActivateListen {
+        http_listen: hint.map(|a| HttpListen {
             host: a.ip().to_string(),
             port: a.port(),
         }),
@@ -236,7 +180,7 @@ mod tests {
     #[test]
     fn activate_request_serializes_http_listen_hint() {
         let request = ActivateRequest {
-            http_listen: Some(ActivateListen {
+            http_listen: Some(HttpListen {
                 host: "127.0.0.1".into(),
                 port: 18001,
             }),

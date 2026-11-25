@@ -3,9 +3,10 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use crate::app::devres::{self, NftablesBody, NftablesLease, PortBody, SyncBody};
@@ -30,34 +31,20 @@ pub enum ResourceAvailability {
     Stopping,
 }
 
-fn availability_sender() -> &'static tokio::sync::watch::Sender<ResourceAvailability> {
-    static AVAILABILITY: OnceLock<tokio::sync::watch::Sender<ResourceAvailability>> =
-        OnceLock::new();
-    AVAILABILITY.get_or_init(|| {
-        tokio::sync::watch::channel(ResourceAvailability::Unavailable(
-            "app runtime has not registered".into(),
-        ))
-        .0
-    })
-}
+static AVAILABILITY: LazyLock<watch::Sender<ResourceAvailability>> = LazyLock::new(|| {
+    watch::Sender::new(ResourceAvailability::Unavailable(
+        "app runtime has not registered".into(),
+    ))
+});
 
 /// Observe current availability before readiness; pause dependent work on loss or exit.
 /// Like any watch channel, fast transitions may coalesce.
-pub fn resource_availability() -> tokio::sync::watch::Receiver<ResourceAvailability> {
-    availability_sender().subscribe()
-}
-
-fn publish_availability(state: ResourceAvailability) {
-    if state == ResourceAvailability::Available {
-        let _guard = CONTROL_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
-        set_availability(state);
-    } else {
-        set_availability(state);
-    }
+pub fn resource_availability() -> watch::Receiver<ResourceAvailability> {
+    AVAILABILITY.subscribe()
 }
 
 fn set_availability(state: ResourceAvailability) {
-    availability_sender().send_if_modified(|current| {
+    AVAILABILITY.send_if_modified(|current| {
         let state =
             if *current == ResourceAvailability::Stopping || STOPPING.load(Ordering::Acquire) {
                 ResourceAvailability::Stopping
@@ -74,18 +61,13 @@ fn set_availability(state: ResourceAvailability) {
 }
 
 fn wait_for_host_runtime() -> Result<(), String> {
-    let deadline = std::time::Instant::now() + HOST_WAIT_TIMEOUT;
-    while std::time::Instant::now() < deadline {
-        if STOPPING.load(Ordering::Acquire) {
-            return Err("app runtime is stopping".into());
-        }
+    let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
+    while Instant::now() < deadline {
+        ensure_running()?;
         if app_ready_ping() {
             return Ok(());
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(remaining.min(HOST_WAIT_POLL));
     }
     Err(format!(
@@ -95,12 +77,6 @@ fn wait_for_host_runtime() -> Result<(), String> {
     ))
 }
 
-fn wait_for_host_runtime_recovery() {
-    while !STOPPING.load(Ordering::Acquire) && !app_ready_ping() {
-        std::thread::sleep(HOST_WAIT_POLL);
-    }
-}
-
 fn app_ready_ping() -> bool {
     let base = app_base_url();
     let url = format!("{}/api/v1/auth/status", base.trim_end_matches('/'));
@@ -108,10 +84,9 @@ fn app_ready_ping() -> bool {
         return false;
     };
     client
-        .get(&url)
+        .get(url)
         .send()
-        .ok()
-        .is_some_and(|r| r.status().is_success())
+        .is_ok_and(|r| r.status().is_success())
 }
 
 pub fn app_base_url() -> String {
@@ -119,25 +94,22 @@ pub fn app_base_url() -> String {
 }
 
 pub fn sensors_list_url() -> Option<String> {
-    if let Some(url) = runtime_env("TEKA_SENSORS_URL") {
-        return Some(url);
-    }
-    let peer = runtime_env("TEKA_SENSORS_APP_ID")?;
-    Some(format!(
-        "{}/api/v1/app/{peer}/devices",
-        app_base_url().trim_end_matches('/')
-    ))
+    peer_url("TEKA_SENSORS_URL", "TEKA_SENSORS_APP_ID", "devices")
 }
 
 pub fn dhcp_leases_url() -> Option<String> {
-    if let Some(url) = runtime_env("TEKA_DHCP_LEASES_URL") {
-        return Some(url);
-    }
-    let peer = runtime_env("TEKA_DHCP_LEASES_APP_ID")?;
-    Some(format!(
-        "{}/api/v1/app/{peer}/leases",
-        app_base_url().trim_end_matches('/')
-    ))
+    peer_url("TEKA_DHCP_LEASES_URL", "TEKA_DHCP_LEASES_APP_ID", "leases")
+}
+
+fn peer_url(url_env: &str, id_env: &str, resource: &str) -> Option<String> {
+    runtime_env(url_env).or_else(|| {
+        let peer = runtime_env(id_env)?;
+        let base = app_base_url();
+        Some(format!(
+            "{}/api/v1/app/{peer}/{resource}",
+            base.trim_end_matches('/')
+        ))
+    })
 }
 
 fn runtime_env(name: &str) -> Option<String> {
@@ -167,19 +139,21 @@ fn register_client() -> Result<reqwest::blocking::Client, String> {
 
 /// Start registration before dependent work without reporting systemd readiness.
 pub fn start_supervisor() -> Result<(), String> {
-    let _guard = CONTROL_REQUEST.lock().map_err(|e| e.to_string())?;
-    ensure_running()?;
+    let _guard = control_request()?;
     let pending = PENDING_SUPERVISOR.lock().map_err(|e| e.to_string())?.take();
     if let Some((id, listen)) = pending {
         info!(target: "app-runtime", app_id = %id, ?listen, "control plane supervisor starting");
-        spawn_control_plane_supervisor(id, listen)?;
+        std::thread::Builder::new()
+            .name("app-control-plane".into())
+            .spawn(move || control_plane_supervisor(&id, listen))
+            .map_err(|error| format!("control plane supervisor thread spawn failed: {error}"))?;
     }
     Ok(())
 }
 
 pub fn notify_ready() {
     if let Err(error) = start_supervisor() {
-        publish_availability(ResourceAvailability::Unavailable(error.clone()));
+        set_availability(ResourceAvailability::Unavailable(error.clone()));
         warn!("app-runtime: {error}");
         #[cfg(target_os = "linux")]
         return;
@@ -190,13 +164,9 @@ pub fn notify_ready() {
     }
 }
 
-fn activate_with_hint(app_id: &str, hint: Option<SocketAddr>) -> Result<SocketAddr, String> {
-    let _guard = CONTROL_REQUEST.lock().map_err(|e| e.to_string())?;
-    if STOPPING.load(Ordering::Acquire) {
-        return Err("app runtime is stopping".into());
-    }
-    let client = client()?;
-    devres::post_activate(&client, &app_base_url(), app_id, hint)
+fn activate(app_id: &str, hint: Option<SocketAddr>) -> Result<Option<SocketAddr>, String> {
+    let _guard = control_request()?;
+    devres::post_activate(&client()?, &app_base_url(), app_id, hint)
 }
 
 pub fn activate_http_listen(default_app_id: &str) -> Result<SocketAddr, String> {
@@ -205,7 +175,7 @@ pub fn activate_http_listen(default_app_id: &str) -> Result<SocketAddr, String> 
     wait_for_host_runtime()?;
     eprintln!("app-runtime: host app runtime ready at {base}");
     let id = resolve_app_id(default_app_id);
-    let addr = activate_with_hint(&id, None)?;
+    let addr = activate(&id, None)?.ok_or("activate missing httpListen")?;
     if let Ok(mut g) = PENDING_SUPERVISOR.lock() {
         *g = Some((id, Some(addr)));
     }
@@ -222,25 +192,11 @@ pub fn activate_resources(default_app_id: &str) -> Result<(), String> {
 }
 
 fn reactivate(app_id: &str, listen: Option<SocketAddr>) -> Result<(), String> {
-    if let Some(listen) = listen {
-        return activate_with_hint(app_id, Some(listen)).map(|_| ());
+    match (listen, activate(app_id, listen)?) {
+        (Some(_), None) => Err("activate missing httpListen".into()),
+        (None, Some(_)) => Err("resource-only activation returned httpListen".into()),
+        _ => Ok(()),
     }
-    let _guard = CONTROL_REQUEST.lock().map_err(|e| e.to_string())?;
-    if STOPPING.load(Ordering::Acquire) {
-        return Err("app runtime is stopping".into());
-    }
-    devres::post_activate_resources(&client()?, &app_base_url(), app_id)
-}
-
-fn spawn_control_plane_supervisor(
-    app_id: String,
-    listen: Option<SocketAddr>,
-) -> Result<(), String> {
-    std::thread::Builder::new()
-        .name("app-control-plane".into())
-        .spawn(move || control_plane_supervisor(&app_id, listen))
-        .map(|_| ())
-        .map_err(|error| format!("control plane supervisor thread spawn failed: {error}"))
 }
 
 fn control_plane_supervisor(app_id: &str, listen: Option<SocketAddr>) {
@@ -252,7 +208,9 @@ fn control_plane_supervisor(app_id: &str, listen: Option<SocketAddr>) {
         std::thread::sleep(HOST_WAIT_POLL);
         if !app_ready_ping() {
             info!(app_id = %app_id, "waiting for host app runtime recovery");
-            wait_for_host_runtime_recovery();
+            while !STOPPING.load(Ordering::Acquire) && !app_ready_ping() {
+                std::thread::sleep(HOST_WAIT_POLL);
+            }
         }
         info!(app_id = %app_id, ?listen, "host app runtime ready; re-activating");
         loop {
@@ -265,7 +223,7 @@ fn control_plane_supervisor(app_id: &str, listen: Option<SocketAddr>) {
                     if STOPPING.load(Ordering::Acquire) {
                         return;
                     }
-                    publish_availability(ResourceAvailability::Unavailable(e.clone()));
+                    set_availability(ResourceAvailability::Unavailable(e.clone()));
                     warn!(%app_id, error = %e, "re-activate failed");
                     std::thread::sleep(HOST_WAIT_POLL);
                 }
@@ -279,23 +237,23 @@ fn hold_register_stream(app_id: &str) {
     let client = match register_client() {
         Ok(c) => c,
         Err(e) => {
-            publish_availability(ResourceAvailability::Unavailable(e.to_string()));
+            set_availability(ResourceAvailability::Unavailable(e.to_string()));
             warn!(app_id = %app_id, error = %e, "register client build failed");
             return;
         }
     };
-    let url = devres::register_url(&app_base_url(), app_id);
+    let url = devres::runtime_url(&app_base_url(), app_id, "register");
     info!(app_id = %app_id, %url, "register stream connecting");
     let mut resp = match client.get(&url).send() {
         Ok(r) => r,
         Err(e) => {
-            publish_availability(ResourceAvailability::Unavailable(e.to_string()));
+            set_availability(ResourceAvailability::Unavailable(e.to_string()));
             warn!(app_id = %app_id, error = %e, "register stream connect failed");
             return;
         }
     };
     if !resp.status().is_success() {
-        publish_availability(ResourceAvailability::Unavailable(format!(
+        set_availability(ResourceAvailability::Unavailable(format!(
             "register stream rejected: {}",
             resp.status()
         )));
@@ -306,18 +264,21 @@ fn hold_register_stream(app_id: &str) {
         );
         return;
     }
-    publish_availability(ResourceAvailability::Available);
+    {
+        let _guard = CONTROL_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+        set_availability(ResourceAvailability::Available);
+    }
     info!(app_id = %app_id, "register stream connected");
     let mut sink = io::sink();
     match std::io::copy(&mut resp, &mut sink) {
         Ok(n) => {
-            publish_availability(ResourceAvailability::Unavailable(
+            set_availability(ResourceAvailability::Unavailable(
                 "register stream closed".into(),
             ));
             info!(app_id = %app_id, bytes = n, "register stream closed");
         }
         Err(e) => {
-            publish_availability(ResourceAvailability::Unavailable(e.to_string()));
+            set_availability(ResourceAvailability::Unavailable(e.to_string()));
             info!(app_id = %app_id, error = %e, "register stream read error");
         }
     }
@@ -333,33 +294,30 @@ fn port_bodies() -> Vec<PortBody> {
 }
 
 /// Replay current accepted packet policy before ports; never publish partial restoration.
-fn resync_resources(default_app_id: &str, listen: Option<SocketAddr>) {
+fn resync_resources(app_id: &str, listen: Option<SocketAddr>) {
     while !STOPPING.load(Ordering::Acquire) {
-        match replay_resources(default_app_id) {
-            Ok(()) => break,
-            Err(e) => {
-                publish_availability(ResourceAvailability::Unavailable(e.clone()));
-                warn!("app-runtime: {e}");
-                std::thread::sleep(HOST_WAIT_POLL);
-                while !STOPPING.load(Ordering::Acquire) {
-                    match reactivate(default_app_id, listen) {
-                        Ok(()) => break,
-                        Err(e) => {
-                            publish_availability(ResourceAvailability::Unavailable(e.clone()));
-                            warn!("app-runtime: {e}");
-                            std::thread::sleep(HOST_WAIT_POLL);
-                        }
-                    }
-                }
-            }
+        let Err(error) = replay_resources(app_id) else {
+            return;
+        };
+        report_recovery_error(error);
+        while !STOPPING.load(Ordering::Acquire) {
+            let Err(error) = reactivate(app_id, listen) else {
+                break;
+            };
+            report_recovery_error(error);
         }
     }
 }
 
+fn report_recovery_error(error: String) {
+    set_availability(ResourceAvailability::Unavailable(error.clone()));
+    warn!("app-runtime: {error}");
+    std::thread::sleep(HOST_WAIT_POLL);
+}
+
 /// Replace native packet leases; rejected requests never change the accepted replay cache.
 pub fn sync_nftables(default_app_id: &str, leases: &[NftablesLease]) -> Result<(), String> {
-    let _guard = CONTROL_REQUEST.lock().map_err(|e| e.to_string())?;
-    ensure_running()?;
+    let _guard = control_request()?;
     if let Err(error) = push_nftables(default_app_id, leases) {
         if PENDING_SUPERVISOR
             .lock()
@@ -380,7 +338,7 @@ pub fn sync_nftables(default_app_id: &str, leases: &[NftablesLease]) -> Result<(
 
 fn push_nftables(default_app_id: &str, leases: &[NftablesLease]) -> Result<(), String> {
     let id = resolve_app_id(default_app_id);
-    let url = devres::nftables_url(&app_base_url(), &id);
+    let url = devres::runtime_url(&app_base_url(), &id, "nftables");
     let response = client()?
         .put(&url)
         .json(&NftablesBody { leases })
@@ -400,6 +358,12 @@ fn push_nftables(default_app_id: &str, leases: &[NftablesLease]) -> Result<(), S
     Ok(())
 }
 
+fn control_request() -> Result<MutexGuard<'static, ()>, String> {
+    let guard = CONTROL_REQUEST.lock().map_err(|e| e.to_string())?;
+    ensure_running()?;
+    Ok(guard)
+}
+
 fn ensure_running() -> Result<(), String> {
     if STOPPING.load(Ordering::Acquire) {
         Err("app runtime is stopping".into())
@@ -409,8 +373,7 @@ fn ensure_running() -> Result<(), String> {
 }
 
 pub(crate) fn replay_resources(default_app_id: &str) -> Result<(), String> {
-    let _guard = CONTROL_REQUEST.lock().map_err(|e| e.to_string())?;
-    ensure_running()?;
+    let _guard = control_request()?;
     push_cached_nftables(default_app_id)?;
     ensure_running()?;
     push_ports(default_app_id, &port_bodies())
@@ -440,8 +403,7 @@ fn sync_protocol_ports(
     proto: &'static str,
     accepted: &Mutex<Vec<u16>>,
 ) -> Result<(), String> {
-    let _guard = CONTROL_REQUEST.lock().map_err(|e| e.to_string())?;
-    ensure_running()?;
+    let _guard = control_request()?;
     push_cached_nftables(default_app_id)?;
     ensure_running()?;
     let ports: Vec<u16> = ports.iter().copied().filter(|&port| port > 0).collect();
@@ -456,7 +418,7 @@ fn sync_protocol_ports(
 fn push_ports(default_app_id: &str, ports: &[PortBody]) -> Result<(), String> {
     let client = client()?;
     let id = resolve_app_id(default_app_id);
-    let url = devres::ports_url(&app_base_url(), &id);
+    let url = devres::runtime_url(&app_base_url(), &id, "ports");
     client
         .put(&url)
         .json(&SyncBody { ports })
@@ -491,7 +453,7 @@ pub(crate) fn release(default_app_id: &str) {
 fn try_release(default_app_id: &str) -> Result<(), String> {
     let client = client()?;
     let id = resolve_app_id(default_app_id);
-    let url = devres::release_url(&app_base_url(), &id);
+    let url = devres::runtime_url(&app_base_url(), &id, "release");
     client
         .post(&url)
         .send()
@@ -503,6 +465,7 @@ fn try_release(default_app_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
@@ -516,7 +479,7 @@ mod tests {
         *UDP_PORTS.lock().unwrap() = vec![7502];
         let host = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            for status in ["409 Conflict", "200 OK", "200 OK"] {
+            for status in ["409 Conflict", "503 Unavailable", "200 OK", "200 OK"] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut line = String::new();
@@ -549,15 +512,14 @@ mod tests {
             requests
         });
         resync_resources("test-app", None);
-        let requests = host.join().unwrap();
         assert_eq!(
-            requests[0],
-            serde_json::json!({"ports": [{"port": 7502, "proto": "udp"}]})
-        );
-        assert_eq!(requests[1], serde_json::json!({}));
-        assert_eq!(
-            requests[2],
-            serde_json::json!({"ports": [{"port": 7503, "proto": "udp"}]})
+            host.join().unwrap(),
+            [
+                json!({"ports": [{"port": 7502, "proto": "udp"}]}),
+                json!({}),
+                json!({}),
+                json!({"ports": [{"port": 7503, "proto": "udp"}]}),
+            ]
         );
     }
 }
