@@ -566,18 +566,18 @@ fn discovery_status(devices: Vec<DiscoveredDevice>) -> Result<Vec<Value>> {
         .into_iter()
         .map(|device| {
             let hostname = box_hostname(&device.url)?;
-            let mut report = serde_json::Map::new();
-            report.append(json!(device).as_object_mut().unwrap());
-            report.insert("hostname".into(), json!(hostname));
-            let lookup = address_report(deadline, move || device.addresses);
+            let mut report = json!(device);
+            report["hostname"] = json!(hostname);
+            let lookup = address_report(deadline, device.addresses, |_| {});
             Ok((report, lookup))
         })
         .collect::<Result<_>>()?;
     Ok(reports
         .into_iter()
         .map(|(mut report, lookup)| {
-            report.append(lookup().as_object_mut().unwrap());
-            Value::Object(report)
+            let fields = report.as_object_mut().unwrap();
+            fields.append(lookup().as_object_mut().unwrap());
+            report
         })
         .collect())
 }
@@ -726,37 +726,57 @@ fn authenticate_prompt(client: &DeviceClient, status: &Value, label: &str) -> Re
 
 fn address_report(
     mut deadline: Instant,
-    resolve: impl FnOnce() -> BTreeSet<SocketAddr> + Send + 'static,
+    known: BTreeSet<SocketAddr>,
+    resolve: impl FnOnce(&mut dyn FnMut(SocketAddr)) + Send + 'static,
 ) -> impl FnOnce() -> Value {
+    enum Event {
+        Address(SocketAddr, Option<String>),
+        Empty,
+    }
+
+    let mut addresses: BTreeMap<_, _> = known.iter().map(|&address| (address, None)).collect();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        for address in resolve() {
-            if sender.send((address, None)).is_err() {
-                break;
-            }
+        let reverse_lookup = |address| {
             let sender = sender.clone();
             std::thread::spawn(move || {
                 let reverse =
                     dns_lookup::getnameinfo(&address, libc::NI_NAMEREQD | libc::NI_NUMERICSERV)
                         .ok()
                         .map(|(host, _)| host);
-                let _ = sender.send((address, reverse));
+                let _ = sender.send((Instant::now(), Event::Address(address, reverse)));
             });
+        };
+        known.iter().copied().for_each(reverse_lookup);
+        let mut reported = known;
+        resolve(&mut |address| {
+            let published = Instant::now();
+            if published < deadline
+                && reported.insert(address)
+                && sender
+                    .send((published, Event::Address(address, None)))
+                    .is_ok()
+            {
+                reverse_lookup(address);
+            }
+        });
+        if reported.is_empty() {
+            let _ = sender.send((Instant::now(), Event::Empty));
         }
     });
-    let lookup = std::thread::spawn(move || {
-        let mut addresses = BTreeMap::new();
+    move || {
         let state = loop {
             match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok((address, reverse)) => {
+                Ok((published, Event::Address(address, reverse))) if published < deadline => {
                     if addresses.is_empty() {
-                        deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+                        deadline = deadline.min(published + Duration::from_secs(1));
                     }
                     addresses.insert(address, reverse);
                 }
+                Ok((published, Event::Empty)) if published < deadline => break "failed",
+                Ok(_) => {}
                 Err(_) if !addresses.is_empty() => break "ok",
-                Err(mpsc::RecvTimeoutError::Timeout) => break "timeout",
-                Err(_) => break "failed",
+                Err(_) => break "timeout",
             }
         };
         let family = |ipv4| {
@@ -769,8 +789,7 @@ fn address_report(
                 .collect::<Vec<_>>()
         };
         json!({"dns": state, "ipv4": family(true), "ipv6": family(false)})
-    });
-    move || lookup.join().unwrap()
+    }
 }
 
 fn address_host(address: SocketAddr) -> String {
@@ -808,13 +827,13 @@ fn status(device: &str) -> Result<Value> {
     report["credentials"] = json!(credential_source);
     let client = DeviceClient::new(device)?;
     let resolver = client.clone();
-    let lookup = address_report(Instant::now() + Duration::from_secs(5), move || {
-        resolver
-            .resolve_addresses()
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
-    });
+    let lookup = address_report(
+        Instant::now() + Duration::from_secs(5),
+        BTreeSet::new(),
+        move |report| {
+            let _ = resolver.visit_addresses(report);
+        },
+    );
     let response = client
         .http()
         .get(client.endpoint("api/v1/auth/status")?)
@@ -878,6 +897,15 @@ mod tests {
         assert_eq!(reports[0]["ipv4"][0]["address"], "192.0.2.7");
         assert_eq!(reports[0]["ipv6"][0]["address"], "fe80::1%7");
         assert!(reports[0].get("addresses").is_none());
+    }
+
+    #[test]
+    fn expired_reverse_lookup_keeps_advertised_addresses() {
+        let addresses = ["192.0.2.7:0", "[fe80::1%7]:0"].map(|address| address.parse().unwrap());
+        let report = address_report(Instant::now(), addresses.into(), |_| {})();
+        assert_eq!(report["dns"], "ok");
+        assert_eq!(report["ipv4"][0]["address"], "192.0.2.7");
+        assert_eq!(report["ipv6"][0]["address"], "fe80::1%7");
     }
 
     #[test]
@@ -1080,12 +1108,20 @@ mod tests {
     #[test]
     fn device_resolution_accepts_ip_literals_and_system_names() {
         for (url, expected) in [
-            ("http://127.0.0.1/", "127.0.0.1:0"),
-            ("http://[::1]/", "[::1]:0"),
-            ("http://localhost/", "127.0.0.1:0"),
+            ("http://127.0.0.1/", Some("127.0.0.1:0")),
+            ("http://[::1]/", Some("[::1]:0")),
+            ("http://localhost/", None),
         ] {
-            let addresses = DeviceClient::new(url).unwrap().resolve_addresses().unwrap();
-            assert!(addresses.contains(&expected.parse().unwrap()));
+            let mut addresses = Vec::new();
+            DeviceClient::new(url)
+                .unwrap()
+                .visit_addresses(|address| addresses.push(address))
+                .unwrap();
+            if let Some(expected) = expected {
+                assert!(addresses.contains(&expected.parse().unwrap()));
+            } else {
+                assert!(addresses.iter().any(|address| address.ip().is_loopback()));
+            }
         }
     }
 }

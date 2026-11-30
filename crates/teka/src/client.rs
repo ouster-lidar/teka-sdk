@@ -101,13 +101,18 @@ impl DeviceClient {
         &self.client
     }
 
-    /// Resolve the box's hostname using the same resolver as HTTP requests.
-    pub fn resolve_addresses(&self) -> Result<Vec<SocketAddr>> {
+    /// Report addresses as the box's hostname resolves, including separate mDNS replies.
+    pub fn visit_addresses(&self, on_address: impl FnMut(SocketAddr)) -> Result<()> {
         let host = self.base.host_str().context("device URL has no hostname")?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(discovery::resolve_addresses(host))
+            .block_on(discovery::resolve_addresses(
+                host,
+                Duration::from_millis(250),
+                on_address,
+            ))
+            .map(drop)
     }
 
     /// Rejects unsuccessful responses, including the body in the error.

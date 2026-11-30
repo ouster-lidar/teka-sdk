@@ -5,6 +5,7 @@ use scopeguard::guard;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -87,37 +88,88 @@ pub struct MdnsResolver;
 impl dns::Resolve for MdnsResolver {
     fn resolve(&self, name: dns::Name) -> dns::Resolving {
         Box::pin(async move {
-            let addresses = resolve_addresses(name.as_str()).await?;
+            let addresses = resolve_addresses(name.as_str(), Duration::ZERO, |_| {}).await?;
             Ok(Box::new(addresses.into_iter()) as dns::Addrs)
         })
     }
 }
 
-pub(super) async fn resolve_addresses(host: &str) -> Result<Vec<SocketAddr>> {
+pub(super) async fn resolve_addresses(
+    host: &str,
+    collection_window: Duration,
+    mut on_address: impl FnMut(SocketAddr),
+) -> Result<Vec<SocketAddr>> {
     let host = host.trim_matches(['[', ']']);
     let name = host.to_ascii_lowercase();
     if name.trim_end_matches('.').ends_with(".local") {
-        resolve_local(&name).await
+        resolve_local(&name, collection_window, on_address).await
     } else {
-        Ok(tokio::net::lookup_host((host, 0)).await?.collect())
+        Ok(tokio::net::lookup_host((host, 0))
+            .await?
+            .inspect(|&address| on_address(address))
+            .collect())
     }
 }
 
-async fn resolve_local(host: &str) -> Result<Vec<SocketAddr>> {
+async fn resolve_local(
+    host: &str,
+    collection_window: Duration,
+    on_address: impl FnMut(SocketAddr),
+) -> Result<Vec<SocketAddr>> {
     let daemon = guard(ServiceDaemon::new()?, |daemon| drop(daemon.shutdown()));
     let hostname = format!("{}.", host.trim_end_matches('.'));
     let receiver = daemon
         .resolve_hostname(&hostname, Some(RESOLVE_TIMEOUT.as_millis() as u64))
         .context("resolve mDNS hostname")?;
-    let deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
+    collect_local_addresses(
+        host,
+        collection_window,
+        || receiver.recv_async(),
+        on_address,
+    )
+    .await
+}
+
+async fn collect_local_addresses<F>(
+    host: &str,
+    collection_window: Duration,
+    mut recv: impl FnMut() -> F,
+    mut on_address: impl FnMut(SocketAddr),
+) -> Result<Vec<SocketAddr>>
+where
+    F: Future<Output = Result<HostnameResolutionEvent, mdns_sd::RecvError>>,
+{
+    let mut deadline = tokio::time::Instant::now() + RESOLVE_TIMEOUT;
+    let mut addresses = BTreeSet::new();
     while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout_at(deadline, receiver.recv_async()).await?? {
+        let received = tokio::time::timeout_at(deadline, recv()).await;
+        let now = tokio::time::Instant::now();
+        // Tokio accepts a ready receive even when the timer has also expired.
+        if now >= deadline {
+            break;
+        }
+        let event = match received {
+            Ok(Ok(event)) => event,
+            Ok(Err(error)) if addresses.is_empty() => return Err(error.into()),
+            _ => break,
+        };
+        match event {
             HostnameResolutionEvent::AddressesFound(_, found) => {
-                // SocketAddr's natural order gives the preference for these accepted ranges.
-                let addresses: BTreeSet<_> =
-                    found.iter().filter_map(scoped_socket_address).collect();
-                if !addresses.is_empty() {
-                    return Ok(addresses.into_iter().collect());
+                for address in found.iter().filter_map(scoped_socket_address) {
+                    if addresses.is_empty() {
+                        deadline = deadline.min(now + collection_window);
+                    }
+                    if addresses.insert(address) {
+                        // Status can reach its deadline while the other family is still pending.
+                        on_address(address);
+                    }
+                }
+                if !addresses.is_empty()
+                    && (collection_window.is_zero()
+                        || (addresses.iter().any(SocketAddr::is_ipv4)
+                            && addresses.iter().any(SocketAddr::is_ipv6)))
+                {
+                    break;
                 }
             }
             HostnameResolutionEvent::SearchTimeout(_)
@@ -126,7 +178,11 @@ async fn resolve_local(host: &str) -> Result<Vec<SocketAddr>> {
         }
         tokio::task::yield_now().await;
     }
-    bail!("mDNS returned no usable addresses for {host}")
+    if addresses.is_empty() {
+        bail!("mDNS returned no usable addresses for {host}");
+    }
+    // SocketAddr's natural order gives the preference for these accepted ranges.
+    Ok(addresses.into_iter().collect())
 }
 
 fn scoped_socket_address(address: &ScopedIp) -> Option<SocketAddr> {
@@ -163,6 +219,52 @@ mod tests {
         for host in ["user@box.local.", "box.local/path", "box.local?query"] {
             info.host = host.into();
             assert!(discovered_device(&info).is_err());
+        }
+    }
+
+    #[test]
+    fn status_collects_and_publishes_separate_mdns_replies() {
+        let host = "box.local.";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let ipv4 = "192.0.2.1:0".parse::<SocketAddr>().unwrap();
+        let ipv6 = "[fd00::1]:0".parse::<SocketAddr>().unwrap();
+        for (window_ms, callback_ms, second_reply_ms, expected) in [
+            (0, 0, 0, vec![ipv6]),
+            (250, 0, 0, vec![ipv4, ipv6]),
+            (25, 50, 0, vec![ipv6]),
+            (25, 0, 50, vec![ipv6]),
+        ] {
+            let published = std::cell::Cell::new(None);
+            let mut replies = [ipv6, ipv4].into_iter();
+            let addresses = runtime
+                .block_on(collect_local_addresses(
+                    host,
+                    Duration::from_millis(window_ms),
+                    || {
+                        let address = replies.next();
+                        let published = &published;
+                        async move {
+                            let address = address.ok_or(mdns_sd::RecvError::Disconnected)?;
+                            if address == ipv4 {
+                                assert_eq!(published.get(), Some(ipv6));
+                                std::thread::sleep(Duration::from_millis(second_reply_ms));
+                            }
+                            Ok(HostnameResolutionEvent::AddressesFound(
+                                host.into(),
+                                [address.ip().into()].into(),
+                            ))
+                        }
+                    },
+                    |address| {
+                        published.set(Some(address));
+                        std::thread::sleep(Duration::from_millis(callback_ms));
+                    },
+                ))
+                .unwrap();
+            assert_eq!(addresses, expected);
         }
     }
 
