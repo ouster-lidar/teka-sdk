@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::IsTerminal,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -329,7 +329,7 @@ pub fn run(command: DeviceCommand) -> Result<()> {
                     if report["reachability"] == "reachable"
                         && matches!(resolution, "failed" | "timeout")
                     {
-                        eprintln!("⚠ {device}: system resolver {resolution}; device is reachable. Check host DNS/mDNS configuration.");
+                        eprintln!("⚠ {device}: address lookup {resolution}; device is reachable.");
                     }
                 }
             }
@@ -561,27 +561,25 @@ fn choose_devices(
 }
 
 fn discovery_status(devices: Vec<DiscoveredDevice>) -> Result<Vec<Value>> {
-    // Start all lookups before waiting so the deadline is shared across devices.
-    let lookups: Vec<_> = devices
-        .iter()
-        .map(|device| system_resolution(&device.url).ok())
-        .collect();
-    devices
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let reports: Vec<_> = devices
         .into_iter()
-        .zip(lookups)
-        .map(|(device, lookup)| {
+        .map(|device| {
             let hostname = box_hostname(&device.url)?;
             let mut report = serde_json::Map::new();
             report.append(json!(device).as_object_mut().unwrap());
             report.insert("hostname".into(), json!(hostname));
-            let mut resolution = lookup.map_or_else(
-                || json!({"dns": "failed", "ipv4": [], "ipv6": []}),
-                |finish| finish(),
-            );
-            report.append(resolution.as_object_mut().unwrap());
-            Ok(Value::Object(report))
+            let lookup = address_report(deadline, move || device.addresses);
+            Ok((report, lookup))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok(reports
+        .into_iter()
+        .map(|(mut report, lookup)| {
+            report.append(lookup().as_object_mut().unwrap());
+            Value::Object(report)
+        })
+        .collect())
 }
 
 fn print_discovery(devices: &[Value], color: bool) {
@@ -726,31 +724,24 @@ fn authenticate_prompt(client: &DeviceClient, status: &Value, label: &str) -> Re
     Ok(password)
 }
 
-fn system_resolution(device: &str) -> Result<impl FnOnce() -> Value> {
-    let url = reqwest::Url::parse(device)?;
-    let host = url
-        .host_str()
-        .context("device URL has no hostname")?
-        .trim_matches(['[', ']'])
-        .to_owned();
-    let deadline = Instant::now() + Duration::from_secs(1);
+fn address_report(
+    mut deadline: Instant,
+    resolve: impl FnOnce() -> BTreeSet<SocketAddr> + Send + 'static,
+) -> impl FnOnce() -> Value {
     let (sender, receiver) = mpsc::channel();
-    // System resolver calls cannot be cancelled; share one deadline for all lookups.
     std::thread::spawn(move || {
-        if let Ok(addresses) = (host.as_str(), 0).to_socket_addrs() {
-            for address in addresses.collect::<BTreeSet<_>>() {
-                if sender.send((address, None)).is_err() {
-                    break;
-                }
-                let sender = sender.clone();
-                std::thread::spawn(move || {
-                    let reverse =
-                        dns_lookup::getnameinfo(&address, libc::NI_NAMEREQD | libc::NI_NUMERICSERV)
-                            .ok()
-                            .map(|(host, _)| host);
-                    let _ = sender.send((address, reverse));
-                });
+        for address in resolve() {
+            if sender.send((address, None)).is_err() {
+                break;
             }
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let reverse =
+                    dns_lookup::getnameinfo(&address, libc::NI_NAMEREQD | libc::NI_NUMERICSERV)
+                        .ok()
+                        .map(|(host, _)| host);
+                let _ = sender.send((address, reverse));
+            });
         }
     });
     let lookup = std::thread::spawn(move || {
@@ -758,6 +749,9 @@ fn system_resolution(device: &str) -> Result<impl FnOnce() -> Value> {
         let state = loop {
             match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok((address, reverse)) => {
+                    if addresses.is_empty() {
+                        deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+                    }
                     addresses.insert(address, reverse);
                 }
                 Err(_) if !addresses.is_empty() => break "ok",
@@ -776,7 +770,7 @@ fn system_resolution(device: &str) -> Result<impl FnOnce() -> Value> {
         };
         json!({"dns": state, "ipv4": family(true), "ipv6": family(false)})
     });
-    Ok(move || lookup.join().unwrap())
+    move || lookup.join().unwrap()
 }
 
 fn address_host(address: SocketAddr) -> String {
@@ -813,7 +807,14 @@ fn status(device: &str) -> Result<Value> {
     let (password, credential_source) = lookup_credentials(device)?;
     report["credentials"] = json!(credential_source);
     let client = DeviceClient::new(device)?;
-    let lookup = system_resolution(device)?;
+    let resolver = client.clone();
+    let lookup = address_report(Instant::now() + Duration::from_secs(5), move || {
+        resolver
+            .resolve_addresses()
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    });
     let response = client
         .http()
         .get(client.endpoint("api/v1/auth/status")?)
@@ -858,6 +859,26 @@ fn status(device: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_reports_advertised_addresses() {
+        let reports = discovery_status(vec![DiscoveredDevice {
+            name: "Teka Box".into(),
+            url: "http://teka-test-box.local/".into(),
+            hw: None,
+            sn: None,
+            pn: None,
+            version: None,
+            addresses: ["192.0.2.7:0", "[fe80::1%7]:0"]
+                .map(|address| address.parse().unwrap())
+                .into(),
+        }])
+        .unwrap();
+        assert_eq!(reports[0]["dns"], "ok");
+        assert_eq!(reports[0]["ipv4"][0]["address"], "192.0.2.7");
+        assert_eq!(reports[0]["ipv6"][0]["address"], "fe80::1%7");
+        assert!(reports[0].get("addresses").is_none());
+    }
 
     #[test]
     fn status_json_uses_short_hostnames_and_preserves_urls() {
@@ -946,6 +967,7 @@ mod tests {
             pn: None,
             sn: sn.map(str::to_owned),
             version: None,
+            addresses: BTreeSet::new(),
         })
         .collect();
         assert_eq!(discovered_count(&devices, &[]), 4);
@@ -1056,10 +1078,14 @@ mod tests {
     }
 
     #[test]
-    fn system_resolution_accepts_ip_literals() {
-        for url in ["http://127.0.0.1/", "http://[::1]/"] {
-            let report = system_resolution(url).unwrap()();
-            assert_eq!(report["dns"], "ok");
+    fn device_resolution_accepts_ip_literals_and_system_names() {
+        for (url, expected) in [
+            ("http://127.0.0.1/", "127.0.0.1:0"),
+            ("http://[::1]/", "[::1]:0"),
+            ("http://localhost/", "127.0.0.1:0"),
+        ] {
+            let addresses = DeviceClient::new(url).unwrap().resolve_addresses().unwrap();
+            assert!(addresses.contains(&expected.parse().unwrap()));
         }
     }
 }

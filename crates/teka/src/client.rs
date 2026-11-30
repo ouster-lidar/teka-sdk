@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::{
     fs::File,
     io::Read,
+    net::SocketAddr,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -36,6 +37,7 @@ pub struct UploadResponse {
     pub text: String,
 }
 
+#[derive(Clone)]
 pub struct DeviceClient {
     client: Client,
     base: Url,
@@ -97,6 +99,15 @@ impl DeviceClient {
 
     pub fn http(&self) -> &Client {
         &self.client
+    }
+
+    /// Resolve the box's hostname using the same resolver as HTTP requests.
+    pub fn resolve_addresses(&self) -> Result<Vec<SocketAddr>> {
+        let host = self.base.host_str().context("device URL has no hostname")?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(discovery::resolve_addresses(host))
     }
 
     /// Rejects unsuccessful responses, including the body in the error.

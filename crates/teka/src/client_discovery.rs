@@ -20,6 +20,8 @@ pub struct DiscoveredDevice {
     pub sn: Option<String>,
     pub pn: Option<String>,
     pub version: Option<String>,
+    #[serde(skip)]
+    pub addresses: BTreeSet<SocketAddr>,
 }
 
 pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredDevice>> {
@@ -71,6 +73,11 @@ fn discovered_device(info: &ResolvedService) -> Result<DiscoveredDevice> {
         sn: property("sn"),
         pn: property("pn"),
         version: property("v"),
+        addresses: info
+            .addresses
+            .iter()
+            .filter_map(scoped_socket_address)
+            .collect(),
     })
 }
 
@@ -79,15 +86,20 @@ pub struct MdnsResolver;
 
 impl dns::Resolve for MdnsResolver {
     fn resolve(&self, name: dns::Name) -> dns::Resolving {
-        let name = name.as_str().to_ascii_lowercase();
         Box::pin(async move {
-            let addresses = if name.trim_end_matches('.').ends_with(".local") {
-                resolve_local(&name).await?
-            } else {
-                tokio::net::lookup_host((name.as_str(), 0)).await?.collect()
-            };
+            let addresses = resolve_addresses(name.as_str()).await?;
             Ok(Box::new(addresses.into_iter()) as dns::Addrs)
         })
+    }
+}
+
+pub(super) async fn resolve_addresses(host: &str) -> Result<Vec<SocketAddr>> {
+    let host = host.trim_matches(['[', ']']);
+    let name = host.to_ascii_lowercase();
+    if name.trim_end_matches('.').ends_with(".local") {
+        resolve_local(&name).await
+    } else {
+        Ok(tokio::net::lookup_host((host, 0)).await?.collect())
     }
 }
 
@@ -102,16 +114,8 @@ async fn resolve_local(host: &str) -> Result<Vec<SocketAddr>> {
         match tokio::time::timeout_at(deadline, receiver.recv_async()).await?? {
             HostnameResolutionEvent::AddressesFound(_, found) => {
                 // SocketAddr's natural order gives the preference for these accepted ranges.
-                let addresses: BTreeSet<_> = found
-                    .into_iter()
-                    .filter_map(|address| {
-                        let scope = match &address {
-                            ScopedIp::V6(ipv6) => ipv6.scope_id().index,
-                            _ => 0,
-                        };
-                        socket_address(address.to_ip_addr(), scope)
-                    })
-                    .collect();
+                let addresses: BTreeSet<_> =
+                    found.iter().filter_map(scoped_socket_address).collect();
                 if !addresses.is_empty() {
                     return Ok(addresses.into_iter().collect());
                 }
@@ -123,6 +127,14 @@ async fn resolve_local(host: &str) -> Result<Vec<SocketAddr>> {
         tokio::task::yield_now().await;
     }
     bail!("mDNS returned no usable addresses for {host}")
+}
+
+fn scoped_socket_address(address: &ScopedIp) -> Option<SocketAddr> {
+    let scope = match address {
+        ScopedIp::V6(ipv6) => ipv6.scope_id().index,
+        _ => 0,
+    };
+    socket_address(address.to_ip_addr(), scope)
 }
 
 fn socket_address(address: IpAddr, scope: u32) -> Option<SocketAddr> {
