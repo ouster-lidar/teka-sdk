@@ -42,7 +42,7 @@
     }
 
     function streamMessageType(d) {
-        return d && d.type != null ? String(d.type).toUpperCase() : '';
+        return d && d.type != null ? String(d.type) : '';
     }
 
     function refetchOnStatus(d, refetch) {

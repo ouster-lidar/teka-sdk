@@ -3,9 +3,9 @@
 use axum::extract::ws::{Message, WebSocket};
 use serde::Serialize;
 
-pub const SNAPSHOT: &str = "snapshot";
+pub const SNAPSHOT: &str = "SNAPSHOT";
 
-/// `{ "type": "snapshot", "data": T }` where `T` matches the sibling GET body.
+/// `{ "type": "SNAPSHOT", "data": T }` where `T` matches the sibling GET body.
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotFrame<T> {
     #[serde(rename = "type")]
