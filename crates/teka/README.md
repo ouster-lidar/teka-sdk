@@ -1,5 +1,12 @@
 # Teka Rust SDK
 
+[![crates.io](https://img.shields.io/crates/v/teka)](https://crates.io/crates/teka)
+[![docs.rs](https://img.shields.io/docsrs/teka)](https://docs.rs/teka)
+[![MSRV](https://img.shields.io/crates/msrv/teka)](https://crates.io/crates/teka)
+[![downloads](https://img.shields.io/crates/d/teka)](https://crates.io/crates/teka)
+[![license](https://img.shields.io/crates/l/teka)](LICENSE)
+[![dependencies](https://deps.rs/crate/teka/latest/status.svg)](https://deps.rs/crate/teka/latest)
+
 Rust integration for Teka applications, devices and signed TPK files.
 
 ```toml

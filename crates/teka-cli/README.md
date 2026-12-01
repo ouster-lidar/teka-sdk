@@ -1,5 +1,12 @@
 # Teka CLI
 
+[![crates.io](https://img.shields.io/crates/v/teka-cli)](https://crates.io/crates/teka-cli)
+[![docs.rs](https://img.shields.io/docsrs/teka-cli)](https://docs.rs/teka-cli)
+[![MSRV](https://img.shields.io/crates/msrv/teka-cli)](https://crates.io/crates/teka-cli)
+[![downloads](https://img.shields.io/crates/d/teka-cli)](https://crates.io/crates/teka-cli)
+[![license](https://img.shields.io/crates/l/teka-cli)](LICENSE)
+[![dependencies](https://deps.rs/crate/teka-cli/latest/status.svg)](https://deps.rs/crate/teka-cli/latest)
+
 Build app images, manage TPK packages, and deploy to Teka devices. The `teka-cli` package installs the `teka` executable and uses the [`teka`](../teka/README.md) SDK.
 
 ## Install
