@@ -136,7 +136,7 @@ Agent-facing requirements. Commit spec changes before implementing behavior chan
 ### Saved endpoints and credentials
 
 - On successful `box select`, save the working endpoints in the `boxes` map in `${XDG_CONFIG_HOME:-~/.config}/teka/config.json`. Each box ID holds the working `url`, optional `pn` and `sn`, and `selected` (default `false`). Write atomically.
-- When selecting an IP, keep it in the URL. Reuse the ID for an exact saved endpoint. On first selection, read `hostname` from `GET /api/v1/app/teka/status` using the authenticated connection. Use its lowercase short hostname as the box ID. Missing or invalid hostnames fail selection.
+- When selecting an IP, keep it in the URL. Reuse the ID for an exact saved endpoint. On first selection, read `hostname` from the authenticated system status. Use its lowercase short hostname as the box ID. Missing or invalid hostnames fail selection.
 - Migrate legacy hostname-based URLs on the next successful write. Warn and skip old IP-only records and invalid entries. Preserve unknown fields and skipped data on unrelated edits.
 - Key credentials by box ID under service `teka-cli`. Store the ID in the macOS Keychain account or Linux Secret Service `hostname` attribute. Label records `Teka <box-id>` and retain the Linux `sn` attribute or macOS `SN: <serial>` comment.
 - Bind saved passwords to the exact endpoint. Require fresh credentials when the endpoint changes. A non-empty `TEKA_PASSWORD` takes precedence. Report unavailable and locked credential stores distinctly.
@@ -157,14 +157,14 @@ Agent-facing requirements. Commit spec changes before implementing behavior chan
 
 ## System
 
-- `teka system` uses `GET /api/v1/app/teka/status` and `POST /api/v1/app/teka/sysupdate/apply`.
-- `update` validates package structure and transport, a single OS component and architecture, then streams `FILE` as `application/octet-stream`, adds `?reboot=false` with `--no-reboot`, and prints the apply response JSON. The response `result` is `REBOOTING`, `INSTALLED_NO_REBOOT`, or `NO_UPDATE_NEEDED`.
-- `--wait` records the status `version` before upload. For `REBOOTING`, it reauthenticates and polls `update.commit_state`:
-    - `COMMITTED` or `NONE` with a changed `version`: success; print the final status JSON.
-    - `ABORTED_UNHEALTHY` or `FAILED_SET_DEFAULT`: error listing `update.failed_units`.
-    - Original `version` after observing a changed version: error (rolled back).
-    - No result within `TEKA_UPDATE_WAIT_SEC` (default 900): error.
-    - Polls every `TEKA_UPDATE_POLL_MS` (default 1000) and retries failed polls until the deadline.
+- `teka system status` prints the box's system status as JSON, including its identity, architecture, and installed OS version.
+- `teka system update FILE` validates the package structure, transport, single OS component, and target architecture before streaming the file to the box.
+  Print the update response as JSON.
+  With `--no-reboot`, defer the restart. Otherwise, a staged update must report that the box scheduled the reboot or the command exits with an error.
+- With `--wait`, finish immediately if the box needs no update or the restart was deferred.
+  Otherwise, reauthenticate and poll for the submitted OS version after restart.
+  Print the final status as JSON on commit and report an error on rollback or failed trial. For a failed trial, include failed units when the box's health endpoint supplies them.
+  Retry unavailable services every `TEKA_UPDATE_POLL_MS` (default 1000) until `TEKA_UPDATE_WAIT_SEC` (default 900).
 - The library exposes the update and wait steps.
 
 ## Plugins
