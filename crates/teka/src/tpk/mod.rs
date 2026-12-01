@@ -6,7 +6,7 @@ pub mod transport;
 pub mod uki;
 pub mod verify;
 mod zstd_member;
-pub use stream::stream;
+pub use stream::{stream, unpack};
 
 use anyhow::{ensure, Context, Result};
 use der::Decode;
@@ -292,7 +292,7 @@ pub fn inspect_manifest(reader: &mut impl Read) -> Result<Vec<u8>> {
 pub(crate) fn read_envelope(
     reader: &mut impl Read,
     certificates: Option<&verify::Certificates>,
-) -> Result<Package> {
+) -> Result<(Package, String)> {
     let signature = read_cms(reader)?;
     let manifest_bytes = cms::manifest(&signature)?;
     let trusted = match certificates {
@@ -340,14 +340,15 @@ pub(crate) fn read_envelope(
             Ok(member)
         })
         .collect::<Result<_>>()?;
-    Ok(Package {
+    let package = Package {
         manifest_bytes,
         signature,
         manifest,
         members,
         archive_offset,
         archive_size,
-    })
+    };
+    Ok((package, signer))
 }
 
 /// Reads cryptographically valid metadata without asserting publisher trust.
@@ -368,7 +369,7 @@ fn read_seekable(
     certificates: Option<&verify::Certificates>,
 ) -> Result<Package> {
     reader.seek(SeekFrom::Start(0))?;
-    let package = read_envelope(reader, certificates)?;
+    let (package, _) = read_envelope(reader, certificates)?;
     let end = reader.seek(SeekFrom::End(0))?;
     ensure!(
         end == package

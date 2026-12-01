@@ -21,7 +21,7 @@ impl std::fmt::Display for Operational {
 
 impl std::error::Error for Operational {}
 
-fn stage_uki(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
+pub(super) fn copy_member(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
     let mut buffer = [0; 8192];
     loop {
         let count = input.read(&mut buffer)?;
@@ -196,7 +196,7 @@ pub fn signatures(
                 "UKI exceeds staging limit"
             );
             let mut staging = tempfile::NamedTempFile::new().context(Operational)?;
-            stage_uki(&mut input, staging.as_file_mut())?;
+            copy_member(&mut input, staging.as_file_mut())?;
             let trusted = match certificates {
                 Some(certificates) => certificates.os.clone(),
                 None => crate::tpk::uki::embedded_certificates(staging.path())?,
@@ -268,9 +268,9 @@ mod tests {
                 Ok(())
             }
         }
-        let error = stage_uki(&mut BrokenInput, &mut Vec::new()).unwrap_err();
+        let error = copy_member(&mut BrokenInput, &mut Vec::new()).unwrap_err();
         assert!(!error.is::<Operational>());
-        let error = stage_uki(&mut &b"UKI"[..], &mut FullOutput).unwrap_err();
+        let error = copy_member(&mut &b"UKI"[..], &mut FullOutput).unwrap_err();
         assert!(error.is::<Operational>());
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),

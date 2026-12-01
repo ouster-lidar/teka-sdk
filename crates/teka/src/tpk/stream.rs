@@ -1,4 +1,8 @@
-use crate::tpk::{read_envelope, transport, verify::Certificates};
+use crate::tpk::{
+    read_envelope, transport,
+    verify::{copy_member, Certificates, Operational, PackageSignature},
+    Manifest, Member, Package,
+};
 use anyhow::{ensure, Context, Result};
 use std::io::{self, Read, Write};
 
@@ -12,7 +16,7 @@ pub fn stream<R: Read>(
     size: Option<u64>,
     output: &mut impl Write,
 ) -> Result<()> {
-    let package = read_envelope(&mut reader, Some(certificates))?;
+    let (package, _) = read_envelope(&mut reader, Some(certificates))?;
     let selected = package
         .members
         .iter()
@@ -35,4 +39,32 @@ pub fn stream<R: Read>(
     let mut extra = [0];
     ensure!(archive.read(&mut extra)? == 0, "unexpected archive bytes");
     Ok(())
+}
+
+/// Authenticates the manifest, then decodes every member of a sequential package.
+/// `prepare` runs before any payload is read. Its writer factory receives each
+/// authenticated decoded size. Output can precede a later transport error.
+pub fn unpack<R: Read, W: Write, F: FnMut(&Member, u64) -> Result<W>>(
+    mut reader: R,
+    certificates: &Certificates,
+    prepare: impl FnOnce(&Manifest) -> Result<F>,
+) -> Result<(Package, PackageSignature)> {
+    let (package, signer) = read_envelope(&mut reader, Some(certificates))?;
+    let mut open_member = prepare(&package.manifest)?;
+    let mut archive =
+        transport::StreamReader::new(reader, package.root()?, package.archive_size())?;
+    for member in &package.members {
+        let mut input = member.decode(&mut archive)?;
+        let mut output = open_member(member, input.size())?;
+        copy_member(&mut input, &mut output)
+            .with_context(|| format!("decode member {}", member.path))?;
+        output.flush().context(Operational)?;
+    }
+    archive.finish()?;
+    let signature = PackageSignature {
+        valid: true,
+        certificate_fingerprint: signer,
+        role: package.manifest.signing_role(),
+    };
+    Ok((package, signature))
 }

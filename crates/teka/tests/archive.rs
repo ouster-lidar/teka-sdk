@@ -96,6 +96,52 @@ fn package_round_trip_and_rejects_invalid_input() {
 }
 
 #[test]
+fn unpack_writes_each_member_and_reports_late_decode_errors() {
+    let mut manifest = common::manifest(PAYLOAD.len());
+    let component = &mut manifest["components"][0];
+    component["type"] = json!("os");
+    component["uki"] = json!({"path": "boot.efi"});
+    let (certificate, key) = common::signer();
+    let trust = teka::tpk::verify::Certificates {
+        os: vec![common::tpk_cert(&certificate)],
+        ..Default::default()
+    };
+
+    for uki_name in ["boot.efi", "boot.efi.zst"] {
+        // The .zst fixture supplies these bytes as an already compressed frame.
+        let uki = b"boot image";
+        let bytes = fixture::archive(
+            &manifest,
+            &[("demo.raw", PAYLOAD), (uki_name, uki)],
+            &certificate,
+            &key,
+        );
+        let output = tempfile::tempdir().unwrap();
+        let result = teka::tpk::unpack(bytes.as_slice(), &trust, |manifest| {
+            assert_eq!(manifest.signing_role(), teka::tpk::ComponentType::Os);
+            Ok(|member: &teka::tpk::Member, size| {
+                let expected_size = match member.path.as_str() {
+                    "demo.raw" => PAYLOAD.len(),
+                    "boot.efi" => uki.len(),
+                    path => panic!("unexpected member {path}"),
+                };
+                assert_eq!(size, expected_size as u64);
+                Ok(fs::File::create_new(output.path().join(&member.path))?)
+            })
+        });
+        assert_eq!(fs::read(output.path().join("demo.raw")).unwrap(), PAYLOAD);
+        if uki_name.ends_with(".zst") {
+            assert!(result.unwrap_err().to_string().contains("zstd frame"));
+        } else {
+            let (package, signature) = result.unwrap();
+            assert_eq!(package.members.len(), 2);
+            assert_eq!(signature.role, teka::tpk::ComponentType::Os);
+            assert_eq!(fs::read(output.path().join("boot.efi")).unwrap(), uki);
+        }
+    }
+}
+
+#[test]
 fn requires_exact_bounded_signature_and_unambiguous_manifest() {
     let (certificate, key) = common::signer();
     let valid = fixture::archive(
