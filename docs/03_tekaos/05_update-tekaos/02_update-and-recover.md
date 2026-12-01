@@ -13,7 +13,7 @@ To install an update, see [Update TekaOS on a Box](00_README.md).
 
 ## Update the firmware
 
-When new UEFI firmware is out, **General** shows a **UEFI firmware** card. Click **Update UEFI firmware**, and the firmware installs on the next restart.
+When new UEFI firmware is out, **System Update** shows a **UEFI firmware** card. Click **Update UEFI firmware**, and the firmware installs on the next restart.
 
 ## Go back to an older version
 

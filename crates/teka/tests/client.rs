@@ -74,7 +74,7 @@ fn explicit_credentials_keep_session_and_upload_returns_data() {
 
         let (mut stream, _) = listener.accept().unwrap();
         let (path, headers, _) = request(&mut stream);
-        assert_eq!(path, "GET /proxy/api/v1/platform/architecture HTTP/1.1");
+        assert_eq!(path, "GET /proxy/api/v1/system/status HTTP/1.1");
         assert!(headers
             .iter()
             .any(|(key, value)| key == "cookie" && value == "session=test"));
@@ -153,25 +153,57 @@ fn update_wait_accepts_explicit_timing_and_detects_commit() {
     let host = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         for status in [
-            r#"{"version":"new","update":{"commit_state":"PENDING"}}"#,
-            r#"{"version":"new","update":{"commit_state":"COMMITTED"}}"#,
+            r#"{"status":"COMMITTED","version":"old"}"#,
+            r#"{"status":"TRIAL","version":"new"}"#,
+            r#"{"status":"COMMITTED","version":"new"}"#,
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             assert!(request(&mut stream).0.contains("/auth/status"));
             reply(&mut stream, r#"{"auth_disabled":true}"#, "");
             let (mut stream, _) = listener.accept().unwrap();
-            assert!(request(&mut stream).0.contains("/app/teka/status"));
+            assert!(request(&mut stream).0.contains("/system/update"));
             reply(&mut stream, status, "");
         }
     });
     let status = wait_for_commit(
         &host,
         None,
-        "old",
+        "new",
         Instant::now() + Duration::from_secs(10),
         Duration::ZERO,
     )
     .unwrap();
     assert_eq!(status["version"], "new");
+    server.join().unwrap();
+}
+
+#[test]
+fn failed_update_returns_while_health_is_unresponsive() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let (done, finished) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        for body in [
+            r#"{"auth_disabled":true}"#,
+            r#"{"status":"FAILED","version":"new"}"#,
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            request(&mut stream);
+            reply(&mut stream, body, "");
+        }
+        // Leave the health request queued until the caller returns.
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+
+    let error = wait_for_commit(
+        &host,
+        None,
+        "new",
+        Instant::now() + Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "system update new failed");
+    done.send(()).unwrap();
     server.join().unwrap();
 }

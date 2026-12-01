@@ -22,7 +22,7 @@ Start with the section that matches what you see. If you're still stuck, contact
 3. If nothing works, reinstall TekaOS. See [Reset and Update](05_reset-to-factory-settings.md).
 
 > **Tip:**
-> Shut down from System Update before you unplug the power. Pulling the power while TekaOS runs can damage your data.
+> Shut down from **General** before you unplug the power. Pulling the power while TekaOS runs can damage your data.
 
 ## I can't open the web interface
 

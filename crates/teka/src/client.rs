@@ -19,6 +19,7 @@ use std::{
 
 // Prefer HTTPS once boxes support it by default.
 const DEFAULT_SCHEME: &str = "http";
+const JSON_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct PasswordRequired;
@@ -127,10 +128,14 @@ impl DeviceClient {
     }
 
     pub fn get_json(&self, path: &str) -> Result<Value> {
+        self.get_json_with_timeout(path, JSON_TIMEOUT)
+    }
+
+    fn get_json_with_timeout(&self, path: &str, timeout: Duration) -> Result<Value> {
         Ok(Self::response(
             self.client
                 .get(self.endpoint_url(path)?)
-                .timeout(Duration::from_secs(30))
+                .timeout(timeout)
                 .send()?,
         )?
         .json()?)
@@ -184,7 +189,7 @@ impl DeviceClient {
     }
 
     pub fn architecture(&self) -> Result<String> {
-        let status = self.get_json("api/v1/platform/architecture")?;
+        let status = self.teka_status()?;
         normalize_arch(
             status["architecture"]
                 .as_str()
@@ -230,11 +235,11 @@ impl DeviceClient {
     }
 
     pub fn teka_status(&self) -> Result<Value> {
-        self.get_json("api/v1/app/teka/status")
+        self.get_json("api/v1/system/status")
     }
 
     pub fn sysupdate_apply(&self, path: &Path, reboot: bool) -> Result<UploadResponse> {
-        let mut url = self.endpoint_url("api/v1/app/teka/sysupdate/apply")?;
+        let mut url = self.endpoint_url("api/v1/system/update")?;
         if !reboot {
             url.query_pairs_mut().append_pair("reboot", "false");
         }
@@ -280,73 +285,54 @@ pub fn canonical_url(host: &str) -> Result<String> {
     Ok(DeviceClient::base_url(host)?.into())
 }
 
-/// Wait for a rebooting update to commit, retrying while device services restart.
+/// Wait for the staged OS version to commit, retrying while the device restarts.
 pub fn wait_for_commit(
     host: &str,
     password: Option<&str>,
-    before_version: &str,
+    version: &str,
     deadline: Instant,
     poll: Duration,
 ) -> Result<Value> {
-    let fetch_status = || {
+    let fetch_status = || -> Result<_> {
         let client = DeviceClient::new(host)?;
         client.authenticate(password)?;
-        client.teka_status()
+        let status = client.get_json("api/v1/system/update")?;
+        Ok((client, status))
     };
-    let mut changed_version = loop {
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for system update to commit");
-        }
-        match fetch_status() {
-            Ok(status) => {
-                if status_version(&status) != before_version {
-                    break true;
+    while Instant::now() < deadline {
+        if let Ok((client, status)) = fetch_status() {
+            if status["version"].as_str() == Some(version) {
+                match status["status"].as_str() {
+                    Some("COMMITTED") => return Ok(status),
+                    Some("FAILED") => {
+                        let health = deadline
+                            .checked_duration_since(Instant::now())
+                            .and_then(|remaining| {
+                                client
+                                    .get_json_with_timeout(
+                                        "api/v1/system/health",
+                                        remaining.min(JSON_TIMEOUT),
+                                    )
+                                    .ok()
+                            })
+                            .unwrap_or_default();
+                        if let Some(units) = health["failed_units"].as_array() {
+                            let units = units.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+                            if !units.is_empty() {
+                                bail!(
+                                    "system update {version} failed (failed units: {})",
+                                    units.join(", ")
+                                );
+                            }
+                        }
+                        bail!("system update {version} failed");
+                    }
+                    Some("ROLLED_BACK") => bail!("system update {version} rolled back"),
+                    _ => {}
                 }
             }
-            Err(_) => break false,
         }
         thread::sleep(poll);
-    };
-
-    // Services restart while the device boots, so failed polls are retried until the deadline.
-    loop {
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for system update to commit");
-        }
-        let Ok(status) = fetch_status() else {
-            thread::sleep(poll);
-            continue;
-        };
-        changed_version |= status_version(&status) != before_version;
-        match status["update"]["commit_state"].as_str().unwrap_or("") {
-            "COMMITTED" | "NONE" => {
-                if status_version(&status) != before_version {
-                    return Ok(status);
-                }
-                if changed_version {
-                    bail!("system update rolled back");
-                }
-                thread::sleep(poll);
-            }
-            "ABORTED_UNHEALTHY" | "FAILED_SET_DEFAULT" => {
-                let units = status["update"]["failed_units"]
-                    .as_array()
-                    .map(|units| {
-                        units
-                            .iter()
-                            .filter_map(|unit| unit.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .filter(|units| !units.is_empty())
-                    .unwrap_or_else(|| "no failed_units listed".into());
-                bail!("system update failed ({units})");
-            }
-            _ => thread::sleep(poll),
-        }
     }
-}
-
-fn status_version(status: &Value) -> &str {
-    status["version"].as_str().unwrap_or("")
+    bail!("timed out waiting for system update {version} to commit")
 }

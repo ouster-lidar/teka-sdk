@@ -145,7 +145,7 @@ Use system commands to check and update TekaOS. They work on one box at a time.
 teka system status
 ```
 
-Prints the box's status as JSON, including its TekaOS version and the state of its last update.
+Prints the box's status as JSON, including its TekaOS version.
 
 ### update
 
@@ -157,7 +157,7 @@ Sends a TekaOS update package to the box. Learn more in [Update TekaOS on a Box]
 
 | Option | What it does |
 | --- | --- |
-| `--wait` | Waits until the box restarts on the new version, then prints the final status. If the box rolls back, teka exits with an error that lists the services that failed. |
+| `--wait` | Waits for the new version to commit, then prints the final status. A rollback or failed trial exits with an error. For a failed trial, teka lists any failed services the box reports. |
 | `--no-reboot` | Installs the update without restarting. It starts on the next restart. |
 | `--box` | The box to update. |
 

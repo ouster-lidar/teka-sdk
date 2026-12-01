@@ -1,5 +1,5 @@
 use crate::{device::DeviceClient, target::BoxOptions};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::Value;
 use std::{
@@ -52,10 +52,6 @@ pub fn update_deadline() -> Result<Instant> {
     Ok(Instant::now() + Duration::from_secs(secs))
 }
 
-fn status_version(status: &Value) -> &str {
-    status["version"].as_str().unwrap_or("")
-}
-
 pub fn apply(client: &DeviceClient, file: &Path, reboot: bool) -> Result<Value> {
     client.sysupdate_apply(file, reboot)
 }
@@ -63,13 +59,13 @@ pub fn apply(client: &DeviceClient, file: &Path, reboot: bool) -> Result<Value> 
 pub fn wait_for_commit(
     host: &str,
     password: Option<&str>,
-    before_version: &str,
+    version: &str,
     deadline: Instant,
 ) -> Result<Value> {
     crate::device::authentication(teka::client::wait_for_commit(
         host,
         password,
-        before_version,
+        version,
         deadline,
         poll_interval(),
     ))
@@ -106,19 +102,28 @@ pub fn run_update(args: UpdateOptions) -> Result<()> {
         args.file.display(),
         manifest.arch.as_str()
     );
-    let before_version = if args.wait {
-        Some(status_version(&client.teka_status()?).to_owned())
-    } else {
-        None
-    };
     let reboot = !args.no_reboot;
     let response = apply(&client, &file, reboot)?;
-    if args.wait && response["result"].as_str() == Some("REBOOTING") {
-        let before = before_version.context("missing pre-update version")?;
+    let version = match response["status"].as_str() {
+        Some("STAGED") => response["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .context("device returned no staged OS version")?,
+        Some("NOOP") => return Ok(()),
+        _ => bail!("device returned an invalid system update status"),
+    };
+    if !reboot {
+        return Ok(());
+    }
+    ensure!(
+        response["reboot_scheduled"] == true,
+        "system update {version} staged but reboot was not scheduled"
+    );
+    if args.wait {
         let final_status = wait_for_commit(
             &target.url,
             password.as_deref(),
-            &before,
+            version,
             update_deadline()?,
         )?;
         println!("{}", serde_json::to_string(&final_status)?);

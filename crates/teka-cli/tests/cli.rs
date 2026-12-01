@@ -348,10 +348,7 @@ fn authenticated_install_streams_with_cookie_and_profile() {
         serde_json::from_slice::<serde_json::Value>(&requests[1].body).unwrap()["password"],
         "secret"
     );
-    assert_eq!(
-        requests[2].line,
-        "GET /api/v1/platform/architecture HTTP/1.1"
-    );
+    assert_eq!(requests[2].line, "GET /api/v1/system/status HTTP/1.1");
     assert_eq!(
         requests[3].line,
         "POST /api/v1/manager/app/app/remove HTTP/1.1"
@@ -1509,7 +1506,10 @@ fn explicit_ip_endpoint_keeps_its_box_id_in_status_and_deploy() {
     apps_flake(d.path());
     let mut replies = vec![
         ("200 OK", r#"{"auth_disabled":true}"#),
-        ("200 OK", r#"{"hostname":"Teka-Offline-Box.local"}"#),
+        (
+            "200 OK",
+            r#"{"hostname":{"current":"Teka-Offline-Box.local"}}"#,
+        ),
     ];
     replies.extend([("200 OK", r#"{"auth_disabled":true}"#); 4]);
     replies.extend([
@@ -1560,10 +1560,7 @@ fn explicit_ip_endpoint_keeps_its_box_id_in_status_and_deploy() {
     success(&out);
     assert!(String::from_utf8_lossy(&out.stderr).contains("teka-offline-box: deploy succeeded"));
     let requests = server.join().unwrap();
-    assert_eq!(
-        requests[1].line,
-        "GET /base/api/v1/app/teka/status HTTP/1.1"
-    );
+    assert_eq!(requests[1].line, "GET /base/api/v1/system/status HTTP/1.1");
     assert!(requests
         .iter()
         .all(|request| request.line.contains(" /base/api/")));
@@ -1590,7 +1587,7 @@ fn new_ip_selection_reads_the_hostname_after_login() {
     );
     let requests = server.join().unwrap();
     assert_eq!(requests[1].line, "POST /api/v1/auth/login HTTP/1.1");
-    assert_eq!(requests[2].line, "GET /api/v1/app/teka/status HTTP/1.1");
+    assert_eq!(requests[2].line, "GET /api/v1/system/status HTTP/1.1");
     assert!(requests[2]
         .headers
         .to_ascii_lowercase()
@@ -2860,7 +2857,10 @@ fn system_status_prints_json_and_update_streams() {
         ("200 OK", r#"{"version":"1.0","ok":true}"#),
         ("200 OK", r#"{"auth_disabled":true}"#),
         ("200 OK", r#"{"architecture":"amd64"}"#),
-        ("200 OK", r#"{"result":"INSTALLED_NO_REBOOT"}"#),
+        (
+            "200 OK",
+            r#"{"status":"STAGED","version":"test","reboot_scheduled":false}"#,
+        ),
     ]);
     success(
         &cli(d.path())
@@ -2883,6 +2883,7 @@ fn system_status_prints_json_and_update_streams() {
             "system",
             "update",
             "--no-reboot",
+            "--wait",
             "--box",
             &url,
             image.to_str().unwrap(),
@@ -2891,14 +2892,11 @@ fn system_status_prints_json_and_update_streams() {
         .unwrap();
     success(&out);
     let requests = &server.join().unwrap()[2..];
-    assert_eq!(requests[1].line, "GET /api/v1/app/teka/status HTTP/1.1");
-    assert_eq!(
-        requests[3].line,
-        "GET /api/v1/platform/architecture HTTP/1.1"
-    );
+    assert_eq!(requests[1].line, "GET /api/v1/system/status HTTP/1.1");
+    assert_eq!(requests[3].line, "GET /api/v1/system/status HTTP/1.1");
     assert_eq!(
         requests[4].line,
-        "POST /api/v1/app/teka/sysupdate/apply?reboot=false HTTP/1.1"
+        "POST /api/v1/system/update?reboot=false HTTP/1.1"
     );
     assert_eq!(requests[4].body, fs::read(&image).unwrap());
 }
@@ -2911,22 +2909,22 @@ fn system_update_login_and_http_errors() {
         ("200 OK", r#"{"enforcement":true}"#),
         ("200 OK", "{}"),
         ("200 OK", r#"{"architecture":"x86_64"}"#),
-        ("200 OK", r#"{"result":"INSTALLED_NO_REBOOT"}"#),
+        (
+            "200 OK",
+            r#"{"status":"NOOP","version":"test","reboot_scheduled":false}"#,
+        ),
     ]);
     success(
         &system_cli(d.path())
             .env("TEKA_PASSWORD", "secret")
-            .args(["system", "update", "--box", &url])
+            .args(["system", "update", "--wait", "--box", &url])
             .arg(&image)
             .output()
             .unwrap(),
     );
     let requests = server.join().unwrap();
     assert_eq!(requests[1].line, "POST /api/v1/auth/login HTTP/1.1");
-    assert_eq!(
-        requests[2].line,
-        "GET /api/v1/platform/architecture HTTP/1.1"
-    );
+    assert_eq!(requests[2].line, "GET /api/v1/system/status HTTP/1.1");
     assert_eq!(requests[3].body, fs::read(&image).unwrap());
     let (url, server) = serve(vec![("401 Unauthorized", "nope")]);
     let out = system_cli(d.path())
@@ -2938,6 +2936,33 @@ fn system_update_login_and_http_errors() {
     server.join().unwrap();
 }
 
+const REBOOTING_UPDATE: (&str, &str) = (
+    "200 OK",
+    r#"{"status":"STAGED","version":"new","reboot_scheduled":true}"#,
+);
+
+#[test]
+fn system_update_fails_when_requested_reboot_is_not_scheduled() {
+    let d = TempDir::new().unwrap();
+    let image = os_package(d.path(), "update.tpk", Architecture::X86_64);
+    let (url, server) = serve(vec![
+        ("200 OK", r#"{"auth_disabled":true}"#),
+        ("200 OK", r#"{"architecture":"x86_64"}"#),
+        (
+            "200 OK",
+            r#"{"status":"STAGED","version":"new","reboot_scheduled":false}"#,
+        ),
+    ]);
+    let out = system_cli(d.path())
+        .args(["system", "update", "--box", &url])
+        .arg(image)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("staged but reboot was not scheduled"));
+    server.join().unwrap();
+}
+
 #[test]
 fn system_update_wait_commits_after_reboot() {
     let d = TempDir::new().unwrap();
@@ -2946,45 +2971,11 @@ fn system_update_wait_commits_after_reboot() {
         ("200 OK", r#"{"enforcement":true}"#),
         ("200 OK", "{}"),
         ("200 OK", r#"{"architecture":"x86_64"}"#),
-        ("200 OK", r#"{"version":"old"}"#),
-        ("200 OK", r#"{"result":"REBOOTING"}"#),
+        REBOOTING_UPDATE,
         ("503 Service Unavailable", "restarting"),
         ("200 OK", r#"{"enforcement":true}"#),
         ("200 OK", "{}"),
-        (
-            "200 OK",
-            r#"{"version":"old","update":{"commit_state":"NONE"}}"#,
-        ),
-        ("200 OK", r#"{"enforcement":true}"#),
-        ("200 OK", "{}"),
-        (
-            "200 OK",
-            r#"{"version":"old","update":{"commit_state":"COMMITTED"}}"#,
-        ),
-        ("200 OK", r#"{"enforcement":true}"#),
-        ("200 OK", "{}"),
-        (
-            "200 OK",
-            r#"{"version":"old","update":{"commit_state":"PENDING"}}"#,
-        ),
-        ("200 OK", r#"{"enforcement":true}"#),
-        ("200 OK", "{}"),
-        (
-            "200 OK",
-            r#"{"version":"new","update":{"commit_state":"PENDING"}}"#,
-        ),
-        ("200 OK", r#"{"enforcement":true}"#),
-        ("200 OK", "{}"),
-        (
-            "200 OK",
-            r#"{"version":"new","update":{"commit_state":"PENDING"}}"#,
-        ),
-        ("200 OK", r#"{"enforcement":true}"#),
-        ("200 OK", "{}"),
-        (
-            "200 OK",
-            r#"{"version":"new","update":{"commit_state":"COMMITTED"}}"#,
-        ),
+        ("200 OK", r#"{"status":"COMMITTED","version":"new"}"#),
     ]);
     let out = system_cli(d.path())
         .env("TEKA_PASSWORD", "selected-password")
@@ -3000,7 +2991,7 @@ fn system_update_wait_commits_after_reboot() {
         .unwrap();
     success(&out);
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("REBOOTING"));
+    assert!(stdout.contains("STAGED"));
     assert!(stdout.contains("COMMITTED"));
     let logins: Vec<serde_json::Value> = server
         .join()
@@ -3011,7 +3002,7 @@ fn system_update_wait_commits_after_reboot() {
         .collect();
     assert_eq!(
         logins,
-        vec![serde_json::json!({"password": "selected-password"}); 7]
+        vec![serde_json::json!({"password": "selected-password"}); 2]
     );
 }
 
@@ -3019,37 +3010,36 @@ fn system_update_wait_commits_after_reboot() {
 fn system_update_wait_aborts_on_unhealthy() {
     let d = TempDir::new().unwrap();
     let image = os_package(d.path(), "update.tpk", Architecture::X86_64);
-    let (url, server) = serve(vec![
-        ("200 OK", r#"{"auth_disabled":true}"#),
-        ("200 OK", r#"{"architecture":"x86_64"}"#),
-        ("200 OK", r#"{"version":"old"}"#),
-        ("200 OK", r#"{"result":"REBOOTING"}"#),
-        ("200 OK", r#"{"auth_disabled":true}"#),
-        ("200 OK", r#"{"version":"new"}"#),
-        ("200 OK", r#"{"auth_disabled":true}"#),
-        ("200 OK", r#"{"version":"new"}"#),
-        ("200 OK", r#"{"auth_disabled":true}"#),
+    for (health, message) in [
         (
-            "200 OK",
-            r#"{"version":"new","update":{"commit_state":"ABORTED_UNHEALTHY","failed_units":["a.service","b.service"]}}"#,
+            ("200 OK", r#"{"failed_units":["a.service","b.service"]}"#),
+            "system update new failed (failed units: a.service, b.service)",
         ),
-    ]);
-    let out = system_cli(d.path())
-        .args([
-            "system",
-            "update",
-            "--wait",
-            "--box",
-            &url,
-            image.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("a.service"));
-    assert!(stderr.contains("b.service"));
-    server.join().unwrap();
+        (
+            ("503 Service Unavailable", "restarting"),
+            "system update new failed",
+        ),
+    ] {
+        let (url, server) = serve(vec![
+            ("200 OK", r#"{"auth_disabled":true}"#),
+            ("200 OK", r#"{"architecture":"x86_64"}"#),
+            REBOOTING_UPDATE,
+            ("200 OK", r#"{"auth_disabled":true}"#),
+            ("200 OK", r#"{"status":"FAILED","version":"new"}"#),
+            health,
+        ]);
+        let out = system_cli(d.path())
+            .args(["system", "update", "--wait", "--box", &url])
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+        assert_eq!(
+            server.join().unwrap().last().unwrap().line,
+            "GET /api/v1/system/health HTTP/1.1"
+        );
+    }
 }
 
 #[test]
@@ -3059,19 +3049,9 @@ fn system_update_wait_detects_rollback() {
     let (url, server) = serve(vec![
         ("200 OK", r#"{"auth_disabled":true}"#),
         ("200 OK", r#"{"architecture":"x86_64"}"#),
-        ("200 OK", r#"{"version":"same"}"#),
-        ("200 OK", r#"{"result":"REBOOTING"}"#),
+        REBOOTING_UPDATE,
         ("200 OK", r#"{"auth_disabled":true}"#),
-        ("200 OK", r#"{"version":"same"}"#),
-        ("200 OK", r#"{"auth_disabled":true}"#),
-        ("200 OK", r#"{"version":"new"}"#),
-        ("200 OK", r#"{"auth_disabled":true}"#),
-        ("200 OK", r#"{"version":"new"}"#),
-        ("200 OK", r#"{"auth_disabled":true}"#),
-        (
-            "200 OK",
-            r#"{"version":"same","update":{"commit_state":"COMMITTED"}}"#,
-        ),
+        ("200 OK", r#"{"status":"ROLLED_BACK","version":"new"}"#),
     ]);
     let out = system_cli(d.path())
         .args([

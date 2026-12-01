@@ -340,8 +340,10 @@ pub fn run(command: DeviceCommand) -> Result<()> {
 
 fn reported_box_id(client: &DeviceClient) -> Result<String> {
     let status = client.teka_status()?;
-    let hostname = status["hostname"]
+    let hostname = &status["hostname"];
+    let hostname = hostname["current"]
         .as_str()
+        .or_else(|| hostname.as_str())
         .context("box status has no hostname")?;
     let url = reqwest::Url::parse(&format!("http://{hostname}/"))?;
     if !url

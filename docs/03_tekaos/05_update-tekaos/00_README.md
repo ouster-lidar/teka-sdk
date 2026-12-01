@@ -31,7 +31,7 @@ Enter your box's admin password when you're asked. teka saves it, so you won't n
 teka system status
 ```
 
-You'll see the TekaOS version your box runs and the state of its last update.
+You'll see the TekaOS version your box runs.
 
 ## 04. Install the update
 
@@ -41,7 +41,7 @@ teka system update <box>-sysupdate-v<version>.tpk --wait
 
 teka sends the file, and the box restarts into the new version. With `--wait`, teka signs in again after the restart and prints the final status when the update is done.
 
-If the box rolls back instead, teka exits with an error that lists the services that failed. Your box keeps running the version that worked.
+If the box rolls back instead, teka exits with an error. Your box keeps running the version that worked.
 
 ## Install now, restart later
 
