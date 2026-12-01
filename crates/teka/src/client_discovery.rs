@@ -55,20 +55,13 @@ pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredDevice>> {
 }
 
 fn discovered_device(info: &ResolvedService) -> Result<DiscoveredDevice> {
-    let fullname = &info.fullname;
-    let suffix = format!(".{SERVICE}");
-    let name = if fullname.to_ascii_lowercase().ends_with(&suffix) {
-        &fullname[..fullname.len() - suffix.len()]
-    } else {
-        fullname
-    };
     let mut url = Url::parse(&format!("{}://localhost/", super::DEFAULT_SCHEME))?;
     url.set_host(Some(info.host.trim_end_matches('.')))
         .context("invalid mDNS service hostname")?;
     url.set_port(Some(info.port)).unwrap();
     let property = |key| info.get_property_val_str(key).map(str::to_owned);
     Ok(DiscoveredDevice {
-        name: name.to_owned(),
+        name: mdns_sd::instance_name_unescaped(&info.fullname),
         url: url.into(),
         hw: property("hw"),
         sn: property("sn"),
@@ -210,6 +203,15 @@ fn socket_address(address: IpAddr, scope: u32) -> Option<SocketAddr> {
 mod tests {
     use super::*;
     use mdns_sd::ServiceInfo;
+
+    #[test]
+    fn discovery_preserves_instance_name_punctuation() {
+        let name = r"Lab.1\Box";
+        let info = ServiceInfo::new(SERVICE, name, "box.local.", "192.0.2.1", 80, None)
+            .unwrap()
+            .as_resolved_service();
+        assert_eq!(discovered_device(&info).unwrap().name, name);
+    }
 
     #[test]
     fn discovery_rejects_malformed_srv_hosts() {

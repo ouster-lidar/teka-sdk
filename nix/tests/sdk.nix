@@ -23,6 +23,7 @@ in
     sdkCheck
     // {
       nativeCheckInputs = [
+        pkgs.cacert
         pkgs.openssl
         pkgs.osslsigncode
       ]

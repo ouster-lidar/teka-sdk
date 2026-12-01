@@ -67,6 +67,7 @@ craneLib.buildPackage (
     checkInputs = [ openssl ];
     nativeCheckInputs = [
       pkg-config
+      buildPackages.cacert
       buildPackages.gitMinimal
       bashInteractive
       fish
