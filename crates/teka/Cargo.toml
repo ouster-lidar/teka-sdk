@@ -31,8 +31,8 @@ crc32fast = { version = "1", optional = true }
 der = { version = "0.8", features = ["std", "pem"], optional = true }
 libc = { version = "0.2", optional = true }
 mdns-sd = { version = "0.21", default-features = false, features = ["async"], optional = true }
-object = { version = "0.40", default-features = false, features = ["read_core", "pe", "std"], optional = true }
-parking_lot = { version = "0.12", optional = true }
+object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"], optional = true }
+parking_lot = { version = "0.13", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "blocking"], optional = true }
 ring = { version = "0.17", optional = true }
 rustix = { version = "1", features = ["process"], optional = true }
@@ -40,7 +40,7 @@ rustls-pki-types = { version = "1", features = ["std"], optional = true }
 scopeguard = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
-signal-hook = { version = "0.3", default-features = false, optional = true }
+signal-hook = { version = "0.4", default-features = false, optional = true }
 socket2 = { version = "0.6", optional = true }
 spki = { version = "0.8", optional = true }
 tempfile = { version = "3", optional = true }
