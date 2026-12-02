@@ -14,7 +14,7 @@ This is what you'll see:
 | File | What it does |
 | --- | --- |
 | `flake.nix` | Registers the app recipe and declares the Teka SDK input. |
-| `flake.lock` | The SDK commit this app builds with, pinned when you created the app. Commit it with your app. |
+| `flake.lock` | The Nix SDK revision for building the app image. Commit it with your app. |
 | `package.nix` | How the app image builds: the program, its files, and its systemd service. |
 | `manifest.json` | The app ID and release version. |
 | `hello-world.rs` | The program. Other examples use Python, C++, or Rust crates. |
@@ -31,15 +31,19 @@ Change `id` in `manifest.json`. Don't use `default` or start it with mc-.
 
 ## Where the SDK comes from
 
-`teka app init` pins the Teka SDK to the commit of the checkout or flake that supplied the example. Later builds in the folder use that commit, so the app doesn't need the rest of the repository.
-
-To move to a newer SDK, update the lock from your app's folder:
+`teka app init` generates `flake.lock` for the example's Nix SDK input. To update the image builder from your app's folder, run:
 
 ```bash
 nix flake update teka-sdk
 ```
 
-Then rebuild and check that the app still starts.
+Rust templates also include `Cargo.toml` and `Cargo.lock`. Cargo and Nix both use the Rust crate revision in `Cargo.lock`. To update it, run:
+
+```bash
+cargo update -p teka
+```
+
+Commit the updated lockfiles, then rebuild and check that the app still starts.
 
 ## Build and deploy
 

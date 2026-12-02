@@ -1,0 +1,9 @@
+[package]
+name = "registry-consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+teka = { version = "0.1.0", default-features = false }
+
+[workspace]

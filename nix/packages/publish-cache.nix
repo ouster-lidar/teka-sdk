@@ -15,7 +15,6 @@ let
   ];
   roots = [
     sdk.packages.${system}.teka
-    sdk.packages.${system}.teka-src
     sdk.packages.${buildSystem}.teka-runner
   ]
   ++ map (app: sdk.packages.${buildSystem}.${app}.targets.aarch64-linux) apps;

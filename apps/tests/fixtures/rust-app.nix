@@ -1,6 +1,6 @@
 { lib, teka }:
 let
-  # Copy only the app so the SDK dependency must be supplied by the builder.
+  # The detached source has no parent SDK checkout or Cargo configuration.
   src = lib.cleanSourceWith {
     src = ../../examples/hello-pub;
     name = "detached-rust-app";
@@ -22,5 +22,6 @@ in
   (_: {
     passthru = {
       inherit app;
+      registryApp = teka.lib.buildRustApp { srcDir = ./registry-consumer; };
     };
   })

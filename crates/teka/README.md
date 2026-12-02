@@ -24,6 +24,17 @@ teka = "0.1.0"
 teka = { version = "0.1.0", default-features = false, features = ["client"] }
 ```
 
+## Test an SDK branch in your app
+
+To try unreleased changes, add a Cargo patch to your application's workspace-root `Cargo.toml`. Set `branch` to the SDK branch you want to test.
+
+```toml
+[patch.crates-io]
+teka = { git = "https://github.com/ouster-lidar/teka-sdk", branch = "main" }
+```
+
+Run `cargo update -p teka` and commit `Cargo.lock` to pin the resolved commit for Cargo and Nix builds. Run the same command to pick up later branch changes. To return to a published release, remove the patch, set the dependency version, and run `cargo update -p teka` again.
+
 ## External app executables
 
 Install the lifecycle runner separately from the development CLI:

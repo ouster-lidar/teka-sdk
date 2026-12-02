@@ -1,15 +1,11 @@
 {
   lib,
   stdenv,
-  buildPackages,
   craneLib,
   advisoryDb ? null,
 }:
 
 let
-  inherit (buildPackages) runCommand;
-  tekaSrc = buildPackages.callPackage ../packages/teka-src.nix { inherit craneLib; };
-
   buildRustApp =
     {
       srcDir ? null,
@@ -39,19 +35,9 @@ let
       cargoLock = sourceRoot + "/Cargo.lock";
       manifest = builtins.fromTOML (builtins.readFile cargoToml);
       inherit (manifest.package) name version;
-      cargoRoot = "apps/examples/${name}";
-      # Keep Cargo path dependencies at the same relative paths in both builds.
-      assemble =
-        app: sdk:
-        runCommand "${name}-source" { } ''
-          mkdir -p "$out/${cargoRoot}" "$out/crates"
-          cp -r -- ${lib.escapeShellArg "${app}/."} "$out/${cargoRoot}/"
-          cp -r -- ${lib.escapeShellArg "${sdk}"} "$out/crates/teka"
-        '';
-      dummySrc = assemble (craneLib.mkDummySrc { src = appSrc; }) tekaSrc.dummySrc;
       common = {
         pname = name;
-        src = assemble appSrc tekaSrc;
+        src = appSrc;
         inherit
           version
           cargoToml
@@ -59,13 +45,12 @@ let
           buildInputs
           ;
         cargoVendorDir = craneLib.vendorCargoDeps { inherit cargoLock; };
-        postUnpack = "sourceRoot+=/${lib.escapeShellArg cargoRoot}";
         strictDeps = true;
         doCheck = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
         # Cargo caps dependency lints, leaving warnings fatal for our local crates.
         RUSTFLAGS = "-Dwarnings";
       };
-      cargoArtifacts = craneLib.buildDepsOnly (removeAttrs common [ "src" ] // { inherit dummySrc; });
+      cargoArtifacts = craneLib.buildDepsOnly common;
       tests = {
         clippy = craneLib.cargoClippy (
           common

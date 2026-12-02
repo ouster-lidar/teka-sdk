@@ -61,7 +61,6 @@ assert pkgs.lib.all (name: builtins.hasAttr name sdk.inputs) [
   "jetpack"
   "rustsecAdvisoryDb"
 ];
-assert sdk.packages.${system}.teka-src ? dummySrc;
 assert acceptsChecks [ "x86_64-linux" ] [ fixture ];
 assert !(acceptsChecks [ "x86_64-linux" ] [ ./fixtures/missing-manifest/package.nix ]);
 assert !(acceptsChecks [ "x86_64-linux" ] [ ./fixtures/missing-id/package.nix ]);
@@ -102,7 +101,6 @@ assert
       "publish-cache"
       "teka"
       "teka-runner"
-      "teka-src"
     ]
     ++ builtins.attrNames sdk.teka.apps
   );

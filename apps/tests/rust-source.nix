@@ -20,6 +20,7 @@ in
 assert native.app.tests ? audit;
 assert !(withoutAudit.tests ? audit);
 {
+  rust-app-registry = native.registryApp;
   rust-app-source = native.app;
   rust-app-source-cross = cross.app;
 }
