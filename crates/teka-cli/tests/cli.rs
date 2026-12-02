@@ -2755,7 +2755,7 @@ fn nested_plugins_appear_only_in_their_parent_help() {
         "app-another-name",
         "app-build",
         "app-help",
-        "osdev",
+        "extra",
         "system-tool",
     ] {
         plugin_bin(d.path(), name, "echo ran > plugin-ran");
@@ -2796,9 +2796,9 @@ fn nested_plugins_appear_only_in_their_parent_help() {
         if args.contains(&"app") {
             assert!(help.contains("Nested test plugin"), "{help}");
             assert!(help.contains("another-name"), "{help}");
-            assert!(!help.contains("osdev"), "{help}");
+            assert!(!help.contains("extra"), "{help}");
         } else {
-            assert!(help.contains("osdev"), "{help}");
+            assert!(help.contains("extra"), "{help}");
             assert!(help.contains("system-tool"), "{help}");
             assert!(!help.contains("Nested test plugin"), "{help}");
         }
@@ -2811,11 +2811,11 @@ fn plugin_help_uses_metadata_and_command_styles_without_running_plugins() {
     let d = TempDir::new().unwrap();
     let bin = d.path().join("bin");
     fs::create_dir(&bin).unwrap();
-    plugin_bin(d.path(), "osdev", "echo ran > plugin-ran");
+    plugin_bin(d.path(), "extra", "echo ran > plugin-ran");
     plugin_bin(d.path(), "plain", "echo ran > plugin-ran");
     fs::write(
-        bin.join("teka-osdev.completion.json"),
-        r#"{"version":1,"about":"Build and test OS images"}"#,
+        bin.join("teka-extra.completion.json"),
+        r#"{"version":1,"about":"Report build status"}"#,
     )
     .unwrap();
     fs::write(bin.join("teka-plain.completion.json"), "invalid").unwrap();
@@ -2837,11 +2837,11 @@ fn plugin_help_uses_metadata_and_command_styles_without_running_plugins() {
         let help = String::from_utf8(out.stdout).unwrap();
         if color {
             assert!(help.contains("\x1b[1m\x1b[4mPlugins:\x1b[0m"));
-            assert!(help.contains("\x1b[1mosdev\x1b[0m"));
+            assert!(help.contains("\x1b[1mextra\x1b[0m"));
         } else {
             assert!(
                 help.contains(
-                    "Plugins:\n  osdev  Build and test OS images\n  plain  External plugin\n"
+                    "Plugins:\n  extra  Report build status\n  plain  External plugin\n"
                 ),
                 "{help:?}"
             );
