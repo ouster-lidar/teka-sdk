@@ -9,7 +9,13 @@
 - Optional `tpk` exposes packing, parsing, streaming, trust verification, image and UKI APIs under `teka::tpk`. Preserve wire bytes, trust enforcement, streaming failure behavior and the module's unsafe-code restriction.
 - Use optional dependencies and explicit `dep:` feature entries. Keep features additive and retain target-specific dependencies. App builds exclude TPK-only dependencies and CLI code.
 - `teka-cli` provides the `teka` executable and shared command implementation library. It depends on `teka` with defaults disabled and `client,tpk` enabled.
-- Example apps remain independent packages with explicit workspace boundaries and lockfiles. Migrate consumers directly without compatibility aliases.
+- Example apps are independent Cargo workspaces.
+  They declare a crates.io version requirement for `teka` and patch it to the public GitHub `main` branch.
+  `teka app init` copies the Cargo manifest and lockfile so the app can build from its own directory.
+  To select a published release, remove the patch, set the version requirement, and run `cargo update -p teka`.
+- Consumers that need unpublished changes may set `[patch.crates-io]` at their Cargo workspace root to a Git revision or a local SDK checkout.
+- Distributed examples must build from their own directory using sources accessible to app developers.
+- Migrate consumers directly without compatibility aliases.
 
 ## Executables and source layout
 
@@ -17,8 +23,8 @@
 - Appliance services invoke `teka-runner` directly. CLI plugin discovery also exposes it as `teka runner` without a built-in subcommand.
 - TPK commands use only `teka tpk`; preserve existing subcommands, arguments, output and exit codes.
 - Macro expansion uses `$crate` support paths, including a documentation-hidden Tokio re-export, and works with a renamed SDK dependency.
-- Nix workspace composition lives in `nix/default.nix`, package definitions in `nix/packages/`, and CLI checks in `nix/tests/`; reusable app builders live in `nix/apps/`. Export native `teka`, `teka.dist`, `teka-runner` and standalone `teka-src`; keep CLI and runner derivations and Cargo artifacts separate.
-- `teka-src` materializes workspace metadata for use outside this checkout. Cargo consumers build the SDK from source; the runner output installs only `bin/teka-runner`.
+- Nix workspace composition lives in `nix/default.nix`, package definitions in `nix/packages/`, and CLI checks in `nix/tests/`; reusable app builders live in `nix/apps/`. Export native `teka`, `teka.dist` and `teka-runner`; keep CLI and runner derivations and Cargo artifacts separate.
+- The runner output installs only `bin/teka-runner`.
 - CLI archives include embedded VM resources and package-local fallback pins, with one documented update procedure and Nix overrides preserved.
 
 ## Validation and release

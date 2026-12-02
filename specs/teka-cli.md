@@ -197,7 +197,7 @@ Agent-facing requirements. Commit spec changes before implementing behavior chan
 
 ## Packaging and checks
 
-- The repository-root flake owns Crane and exports native `teka`/`default`, `portable`, `teka.dist`, `teka-runner` and standalone `teka-src` outputs for `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`, plus CLI apps and an overlay. Bootstrap uses `portable`; runtime services use only `teka-runner`.
+- The repository-root flake owns Crane and exports native `teka`/`default`, `portable`, `teka.dist` and `teka-runner` outputs for `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`, plus CLI apps and an overlay. Bootstrap uses `portable`; runtime services use only `teka-runner`.
 - Consumers use the root flake and may follow its `nixpkgs` input. Root `nix develop` provides Rust tooling and `teka`. The root flake imports `apps/default.nix` for its example registry and collection checks, with one shared lockfile; standalone example flakes consume the same app builder.
 - CLI and runner use separate Crane artifacts and source filters rooted at the workspace, preserving both member manifests and each build's embedded resources and fixtures.
 - Portable outputs resolve UKI verifiers on `PATH`, with no embedded Nix-store paths. Linux binaries are static; Apple Silicon binaries statically link third-party libraries and retain macOS system linkage.

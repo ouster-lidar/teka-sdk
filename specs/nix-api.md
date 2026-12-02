@@ -61,7 +61,12 @@ Static web apps still need a primary service. Use `Type = "oneshot"; ExecStart =
 
 ### Recipe helpers
 
-- `teka.lib.buildRustApp` takes exactly one of `srcDir` (a crate directory) and `src` (a source tree with evaluation-readable Cargo metadata and lockfile). It accepts standard `nativeBuildInputs`, `buildInputs`, and `meta`. It builds with static musl by default. Set `static = false` when the executable must load host plugins or shared libraries. A local dependency on the bundled SDK uses `path = "../../../crates/teka"`. The result exposes `tests.clippy`, `tests.fmt`, and optional `tests.audit` for inclusion in flake checks.
+- `teka.lib.buildRustApp` takes exactly one of `srcDir` (a crate directory) and `src` (a source tree with evaluation-readable Cargo metadata and lockfile). It accepts standard `nativeBuildInputs`, `buildInputs`, and `meta`. It builds with static musl by default. Set `static = false` when the executable must load host plugins or shared libraries. The result exposes `tests.clippy`, `tests.fmt`, and optional `tests.audit` for inclusion in flake checks.
+- The builder vendors dependencies from the app's `Cargo.lock`, including pinned Git dependencies. It does not select or rewrite those sources.
+- `teka app init` copies the example's `flake.nix` and generates `flake.lock`.
+  For Rust templates it also copies `Cargo.toml` and `Cargo.lock`.
+  Bundled Rust examples lock `teka` to a commit on the public GitHub `main` branch.
+  Use `cargo update -p teka` to refresh the Rust pin.
 - `teka.lib.tekaRunner` supplies the runner for the app target.
 - `teka.lib.wayland` provides `dbus`, `fontsConf`, `mesaLlvmPreload`, and `rootPackage`. The Wayland profile adds default files, loads `/etc/teka/wlroots.env`, and runs host checks. Use `hostEtcBindPaths` for host `/etc` binds. The `mkShellEnv { clientPath, clientLd }` snippet puts client tools first on `PATH` and host libraries first on `LD_LIBRARY_PATH`.
 
@@ -84,5 +89,4 @@ The package exposes `pname` and `version` from the manifest, `image` for the sig
 
 - `lib.certs.app.dev` is the SDK development app certificate in PEM form.
 - `lib.mkErofsImageScript { erofs-utils, output, sourceDir, extraArgs ? [ ] }` returns shell code to create and verify an EROFS filesystem. Pass build-platform tools, shell expressions for `output` and `sourceDir`, and literal arguments in `extraArgs`.
-- `packages.<system>.teka-src` supplies the Rust SDK source with Cargo workspace metadata materialized.
 - `overlays.default` provides `pkgs.teka`. Use `pkgs.buildPackages.teka` to run the CLI during a cross-build.

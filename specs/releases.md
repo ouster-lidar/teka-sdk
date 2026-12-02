@@ -24,7 +24,7 @@ Choose and commit the version when preparing a release. Keep it unchanged during
 
 ## Prepare the release commit
 
-1. Choose the version and update `workspace.package.version` in the root `Cargo.toml`. The first release can retain the existing `0.1.0`.
+1. Choose the version and update `workspace.package.version` in the root `Cargo.toml`.
 2. Update the `teka` dependency version in `crates/teka-cli/Cargo.toml` to the same version. Review the independent manifests under `apps/examples/` and update their `teka` requirements as needed, especially across a breaking minor bump. Example app versions remain independent.
 3. Refresh the workspace `Cargo.lock` and any affected example lockfiles with Cargo. Review the diff and avoid unrelated dependency upgrades. Verify the resulting workspace with `cargo metadata --locked --no-deps --format-version 1` in the development shell.
 4. Commit the version changes with a subject such as `release: Prepare v0.1.1` and a body describing the release's motivation and scope in bullets. Get the release commit onto the release branch before tagging it.
@@ -80,8 +80,11 @@ Download the published assets and verify their checksums. On each platform, make
 
 Once `install.sh` is on GitHub's `main` branch, run `nix run .#test-published-install` on both builders to validate the public installer and latest release in fresh VMs. See the [installer test procedure](installer-test.md).
 
+## Publish the Rust crates
+
+- Publish `teka` to crates.io before `teka-cli`, which depends on that release.
+- Once a published version includes the changes a downstream app requires, remove its temporary Cargo patch, update the version requirement, and refresh its lockfile.
+
 ## Follow-up automation
 
 A future GitHub Actions workflow can trigger on `v*` tags, require the tag to equal `v` plus the Cargo workspace version, build and check both platforms, merge checksums, and upload all assets to a draft release. Keep publication as a review step initially. This repository does not currently have a GitHub release workflow.
-
-Publishing crates to crates.io is a separate release step to decide later; a GitHub release does not publish them. If enabled, publish `teka` before `teka-cli`, which depends on it.
