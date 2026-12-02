@@ -11,7 +11,7 @@ Rust integration for Teka applications, devices and signed TPK files.
 
 ```toml
 [dependencies]
-teka = "0.1.0"
+teka = "0.2.0"
 ```
 
 - The default `app` feature provides registration, resource leases, startup and HTTP/WebSocket helpers through `teka::app`.
@@ -21,7 +21,7 @@ teka = "0.1.0"
 - Disable default features when only device or TPK APIs are needed:
 
 ```toml
-teka = { version = "0.1.0", default-features = false, features = ["client"] }
+teka = { version = "0.2.0", default-features = false, features = ["client"] }
 ```
 
 ## Test an SDK branch in your app
@@ -40,7 +40,7 @@ Run `cargo update -p teka` and commit `Cargo.lock` to pin the resolved commit fo
 Install the lifecycle runner separately from the development CLI:
 
 ```sh
-cargo install teka --version 0.1.0 --bin teka-runner --locked
+cargo install teka --version 0.2.0 --bin teka-runner --locked
 teka-runner my-app tcp 8000 python3 server.py
 ```
 
