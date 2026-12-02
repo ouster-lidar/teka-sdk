@@ -21,6 +21,7 @@ in
 }:
 let
   inherit (nixpkgs) lib;
+  # The app catalog is available before Nix fetches the package inputs.
   versionNumber = "(0|[1-9][0-9]*)";
   prereleaseId = "(${versionNumber}|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)";
   readApp =
@@ -31,35 +32,40 @@ let
     }:
     let
       manifest = builtins.dirOf package + "/manifest.json";
-      data = lib.importJSON manifest;
+      data = builtins.fromJSON (builtins.readFile manifest);
       id = data.id or (throw "Missing id in ${toString manifest}");
       version = data.version or (throw "Missing version in ${toString manifest}");
     in
-    assert lib.assertMsg (builtins.pathExists manifest) "Missing ${toString manifest}";
-    assert lib.assertMsg (
-      builtins.isString id && builtins.match "[a-z0-9][a-z0-9_-]{0,63}" id != null && id != "default"
-    ) "Invalid id in ${toString manifest}";
-    assert lib.assertMsg (
-      builtins.isString version
-      && builtins.stringLength version <= 64
-      &&
-        builtins.match "${versionNumber}\\.${versionNumber}\\.${versionNumber}(-${prereleaseId}(\\.${prereleaseId})*)?" version
-        != null
-    ) "Invalid version in ${toString manifest}";
-    lib.nameValuePair id {
-      inherit
-        package
-        modules
-        imageCheck
-        manifest
-        version
-        ;
-      fullVersion = "${version}+${buildId}";
+    assert builtins.pathExists manifest || throw "Missing ${toString manifest}";
+    assert
+      (builtins.isString id && builtins.match "[a-z0-9][a-z0-9_-]{0,63}" id != null && id != "default")
+      || throw "Invalid id in ${toString manifest}";
+    assert
+      (
+        builtins.isString version
+        && builtins.stringLength version <= 64
+        &&
+          builtins.match "${versionNumber}\\.${versionNumber}\\.${versionNumber}(-${prereleaseId}(\\.${prereleaseId})*)?" version
+          != null
+      )
+      || throw "Invalid version in ${toString manifest}";
+    {
+      name = id;
+      value = {
+        inherit
+          package
+          modules
+          imageCheck
+          manifest
+          version
+          ;
+        fullVersion = "${version}+${buildId}";
+      };
     };
   appsById = builtins.listToAttrs (
     map (app: readApp (if builtins.isPath app then { package = app; } else app)) apps
   );
-  appNames = lib.attrNames appsById;
+  appNames = builtins.attrNames appsById;
   artifactBase = id: target: "${id}-${target}-v${appsById.${id}.fullVersion}";
   buildId =
     let
@@ -242,29 +248,33 @@ let
     ) "Duplicate app check names for ${buildSystem}";
     checks;
 in
-assert lib.assertMsg (builtins.length apps == builtins.length appNames) "Duplicate app ID";
-assert lib.assertMsg (
-  systems != [ ] && lib.all (system: lib.elem system supportedSystems) systems
-) "Teka app builders and targets must be x86_64-linux or aarch64-linux";
-assert lib.assertMsg (lib.unique systems == systems) "Duplicate Teka app systems";
+assert builtins.length apps == builtins.length appNames || throw "Duplicate app ID";
+assert
+  (systems != [ ] && builtins.all (system: builtins.elem system supportedSystems) systems)
+  || throw "Teka app builders and targets must be x86_64-linux or aarch64-linux";
+assert
+  builtins.length (builtins.attrNames (builtins.groupBy (system: system) systems))
+  == builtins.length systems
+  || throw "Duplicate Teka app systems";
 {
   teka.lib.linkFarm = system: nixpkgs.legacyPackages.${system}.linkFarm;
-  teka.apps = lib.genAttrs appNames (id: {
+  teka.apps = builtins.mapAttrs (_: app: {
     path =
       let
         root = toString (self.outPath or "");
-        dir = toString (builtins.dirOf appsById.${id}.package);
+        dir = toString (builtins.dirOf app.package);
         prefix = root + "/";
+        prefixLength = builtins.stringLength prefix;
       in
       if root == "" then
         null
       else if dir == root then
         "."
-      else if lib.hasPrefix prefix dir then
-        builtins.unsafeDiscardStringContext (lib.removePrefix prefix dir)
+      else if builtins.substring 0 prefixLength dir == prefix then
+        builtins.unsafeDiscardStringContext (builtins.substring prefixLength (-1) dir)
       else
         null;
-  });
+  }) appsById;
   packages =
     forSystems packagesFor
     // lib.optionalAttrs (lib.elem "aarch64-linux" systems) {
