@@ -2,11 +2,11 @@ mod common;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::mpsc,
     time::Duration,
 };
@@ -961,6 +961,42 @@ fn build_passes_builder_and_target_systems() {
             "{calls}"
         );
     }
+}
+
+#[test]
+fn app_list_shows_nix_progress_before_eval_finishes() {
+    let d = TempDir::new().unwrap();
+    apps_flake(d.path());
+    script(
+        &d.path().join("bin/nix"),
+        r#"echo 'copying flake input' >&2
+for attempt in 1 2 3 4 5; do
+    if [ -f progress-seen ]; then
+        printf '{"hello-world":null}'
+        exit 0
+    fi
+    sleep 1
+done
+echo 'progress was never received' >&2
+exit 1"#,
+    );
+    let mut child = cli(d.path())
+        .args(["app", "list"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut progress = String::new();
+    stderr.read_line(&mut progress).unwrap();
+    fs::write(d.path().join("progress-seen"), "").unwrap();
+    let mut remaining = String::new();
+    stderr.read_to_string(&mut remaining).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{remaining}");
+    assert_eq!(progress, "copying flake input\n");
+    assert!(remaining.is_empty(), "{remaining}");
+    assert_eq!(output.stdout, b"hello-world\n");
 }
 
 #[test]

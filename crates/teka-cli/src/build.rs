@@ -3,10 +3,13 @@ use anyhow::{bail, Context, Result};
 use clap::Args;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    io::{IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Args)]
@@ -189,16 +192,50 @@ pub fn package_paths_at(apps: &[String], root: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+fn eval_catalog(reference: &str, apply: &str) -> Result<String> {
+    let mut command = Command::new("nix");
+    command
+        .args([
+            "eval",
+            &format!("{reference}#."),
+            "--apply",
+            apply,
+            "--json",
+            "--no-write-lock-file",
+            // Keep Nix's progress on separate lines from the delayed status.
+            "--log-format",
+            "raw",
+        ])
+        .stderr(Stdio::inherit());
+
+    let output = thread::scope(|scope| {
+        let (finished, waiting) = mpsc::channel::<()>();
+        if io::stderr().is_terminal() {
+            scope.spawn(move || {
+                if waiting.recv_timeout(Duration::from_secs(1))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    let _ = writeln!(io::stderr().lock(), "⏳\u{fe0e} Reading app catalog...");
+                }
+            });
+        }
+        let output = command.output();
+        drop(finished);
+        output
+    })
+    .context("start catalog lookup")?;
+    if !output.status.success() {
+        bail!("catalog lookup failed ({})", output.status);
+    }
+    String::from_utf8(output.stdout).context("catalog output is not UTF-8")
+}
+
 fn load_apps(directory: &Path) -> Result<Option<AppCatalog>> {
     let reference = flake_reference(directory)?;
-    let output = checked_output(Command::new("nix").args([
-        "eval",
-        &format!("{reference}#."),
-        "--apply",
+    let output = eval_catalog(
+        &reference,
         "flake: if flake ? teka.apps then builtins.mapAttrs (_: app: app.path or null) flake.teka.apps else null",
-        "--json",
-        "--no-write-lock-file",
-    ]))
+    )
     .with_context(|| format!("read teka.apps from {reference}"))?;
     let paths: Option<AppPaths> = serde_json::from_str(&output)
         .with_context(|| format!("invalid teka.apps from {reference}"))?;
@@ -222,14 +259,10 @@ struct TemplateExports {
 }
 
 fn template_exports(reference: &str) -> Result<Option<TemplateExports>> {
-    let output = checked_output(Command::new("nix").args([
-        "eval",
-        &format!("{reference}#."),
-        "--apply",
+    let output = eval_catalog(
+        reference,
         "flake: if flake ? templates then { names = builtins.attrNames flake.templates; is_sdk = flake ? lib.mkAppOutputs; } else null",
-        "--json",
-        "--no-write-lock-file",
-    ]))
+    )
     .with_context(|| format!("read templates from {reference}"))?;
     serde_json::from_str(&output)
         .with_context(|| format!("invalid template names from {reference}"))
