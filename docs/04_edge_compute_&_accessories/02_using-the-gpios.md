@@ -27,7 +27,7 @@ An input pin needs a pull-up or pull-down resistor. Without one, the pin holds i
 
 ## Build a GPIO app
 
-The [hello-gpio](https://gitlab.com/ouster/ia/teka-sdk/-/tree/main/apps/examples/hello-gpio) template toggles GPIO lines once a second with libgpiod. It ships the same program in Python (toggle_gpio.py) and C++ (toggle_gpio.cpp). You change the code and a few settings. The template handles the packaging, so you don't need to know Nix.
+The [hello-gpio](https://github.com/ouster-lidar/teka-sdk/tree/main/apps/examples/hello-gpio) template toggles GPIO lines once a second with libgpiod. It ships the same program in Python (toggle_gpio.py) and C++ (toggle_gpio.cpp). You change the code and a few settings. The template handles the packaging, so you don't need to know Nix.
 
 ### Get the template
 

@@ -160,7 +160,7 @@ Run the same command after each change. teka replaces the app and keeps its data
 
 - [ZED Box Mini connectivity](../04_edge_compute_&_accessories/01_zed-box-mini-connectivity.md): learn about the ZED Box Mini's ports.
 - [Using the GPIOs](../04_edge_compute_&_accessories/02_using-the-gpios.md): build an app that drives the GPIO pins.
-- [hello-ouster-world](https://gitlab.com/ouster/ia/teka-sdk/-/tree/main/apps/examples/hello-ouster-world): open an OSF recording or a live Ouster sensor and view it in your browser.
+- [hello-ouster-world](https://github.com/ouster-lidar/teka-sdk/tree/main/apps/examples/hello-ouster-world): open an OSF recording or a live Ouster sensor and view it in your browser.
 - [Uninstall TekaOS](../04_edge_compute_&_accessories/06_uninstall-tekaos.md): go back to Stereolabs' JetPack image.
 - [Teka Apps](../02_teka-apps/00_README.md): build your own apps and try more examples.
 - [TekaOS documentation](../03_tekaos/00_README.md): use the box API and system utilities.
