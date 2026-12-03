@@ -2840,9 +2840,7 @@ fn plugin_help_uses_metadata_and_command_styles_without_running_plugins() {
             assert!(help.contains("\x1b[1mextra\x1b[0m"));
         } else {
             assert!(
-                help.contains(
-                    "Plugins:\n  extra  Report build status\n  plain  External plugin\n"
-                ),
+                help.contains("Plugins:\n  extra  Report build status\n  plain  External plugin\n"),
                 "{help:?}"
             );
             assert!(!help.contains('\x1b'));
