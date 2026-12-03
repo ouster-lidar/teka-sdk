@@ -5,11 +5,11 @@
   nodejs,
 }:
 let
-  version = "5.218.2";
+  version = "5.239.1";
   # npm publishes one bundled cli.cjs and no runtime dependencies.
   tarball = fetchurl {
     url = "https://registry.npmjs.org/fern-api/-/fern-api-${version}.tgz";
-    hash = "sha256-0jKZul2B5RcSuAkt85mG9f9xrwkQWrtpckOtNCeBmnc=";
+    hash = "sha256-tD7w4IuVeiww4C7gqmTUguezQHpDzPs0wLIePPtpek0=";
   };
 in
 runCommand "fern-api-${version}"
