@@ -109,7 +109,7 @@ assert package.pname == "packaging-probe";
 assert package.version == "1.2.3-rc.1";
 assert
   package.tpkFileName == "packaging-probe-${system}-v1.2.3-rc.1+20260102030405.gabc1234.nf16d05e.tpk";
-assert sdk.packages.${system}.hello-world.version == "0.1.0-alpha.1";
+assert sdk.packages.${system}.hello-world.version == "0.2.0";
 assert sdk.teka.apps.hello-firefox.path == "apps/examples/hello-firefox";
 assert
   let
