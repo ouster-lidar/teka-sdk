@@ -2,7 +2,7 @@
 let
   # The detached source has no parent SDK checkout or Cargo configuration.
   src = lib.cleanSourceWith {
-    src = ../../examples/hello-pub;
+    src = ./git-consumer;
     name = "detached-rust-app";
     filter =
       path: type:
@@ -13,7 +13,7 @@ let
   };
   app = teka.lib.buildRustApp {
     inherit src;
-    meta.mainProgram = "hello-pub";
+    meta.mainProgram = "git-consumer";
   };
 in
 (teka.lib.mkAppImage {

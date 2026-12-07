@@ -318,7 +318,7 @@ fn rejects_sdk_sources_without_a_committed_revision() {
 }
 
 #[test]
-fn uses_the_bundled_sdk_when_the_project_has_no_templates() {
+fn uses_the_examples_flake_when_the_project_has_no_templates() {
     let temp = TempDir::new().unwrap();
     let (mut command, sdk) = init(temp.path(), &["new-app"]);
     git(temp.path(), &["init"]);
@@ -327,19 +327,14 @@ fn uses_the_bundled_sdk_when_the_project_has_no_templates() {
         .env_remove("TEKA_APPS_FLAKE_ROOT")
         .env("TEKA_TEST_SDK_METADATA", "{}")
         .env("TEKA_TEST_UNPINNED_CATALOG", "null");
-    let Some(reference) = option_env!("TEKA_SDK_REF").filter(|reference| !reference.is_empty())
-    else {
-        failure(command.output().unwrap(), "this build has no pinned SDK");
-        return;
-    };
     success(command.output().unwrap());
     assert_eq!(
         fs::read_to_string(sdk.path().join("init-args")).unwrap(),
-        format!("flake\nnew\n--template\n{reference}\n--\nnew-app\n")
+        "flake\nnew\n--template\ngithub:ouster-lidar/teka-example-apps\n--\nnew-app\n"
     );
     assert_eq!(
         fs::read_to_string(sdk.path().join("lock-args")).unwrap(),
-        format!("flake\nlock\npath:.\n--override-input\nteka-sdk\n{reference}\n--output-lock-file\nflake.lock\n")
+        "flake\nlock\npath:.\n"
     );
 }
 

@@ -16,52 +16,6 @@
         "type": "github"
       }
     },
-    "cuda-legacy": {
-      "inputs": {
-        "flake-parts": [
-          "jetpack",
-          "cuda-legacy"
-        ],
-        "nixpkgs": [
-          "jetpack",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1779836515,
-        "narHash": "sha256-X/AwJZeTjxetRM7JG2BXeffKa1PIg/uo8AP5TX/+kb0=",
-        "owner": "nixos-cuda",
-        "repo": "cuda-legacy",
-        "rev": "baf22622e1114bb36412e5cebe2303f302edb882",
-        "type": "github"
-      },
-      "original": {
-        "owner": "nixos-cuda",
-        "repo": "cuda-legacy",
-        "type": "github"
-      }
-    },
-    "jetpack": {
-      "inputs": {
-        "cuda-legacy": "cuda-legacy",
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1796059771,
-        "narHash": "sha256-R3QlNA9WtKz9QLX3tYzXkuQMe8gp2WzKnd0E7uqeCtY=",
-        "owner": "anduril",
-        "repo": "jetpack-nixos",
-        "rev": "83798fce7d3a9175b4bf8c7bc63d23e75acaebcd",
-        "type": "github"
-      },
-      "original": {
-        "owner": "anduril",
-        "repo": "jetpack-nixos",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796307004,
@@ -81,7 +35,6 @@
     "root": {
       "inputs": {
         "crane": "crane",
-        "jetpack": "jetpack",
         "nixpkgs": "nixpkgs",
         "rustsecAdvisoryDb": "rustsecAdvisoryDb"
       }

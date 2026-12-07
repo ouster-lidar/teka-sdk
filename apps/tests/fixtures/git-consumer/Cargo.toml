@@ -1,0 +1,12 @@
+[package]
+name = "git-consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+teka = { version = "0.1.0", default-features = false }
+
+[workspace]
+
+[patch.crates-io]
+teka = { git = "https://github.com/ouster-lidar/teka-sdk", branch = "main" }

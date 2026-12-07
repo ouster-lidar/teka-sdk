@@ -4,7 +4,7 @@ let
   pkgs = sdk.inputs.nixpkgs.legacyPackages.${system};
   name = "packaging-probe";
   target = if system == "x86_64-linux" then "aarch64-linux" else "x86_64-linux";
-  webSrc = ../examples/hello-webui/web;
+  webSrc = ./fixtures/web;
   web = pkgs.runCommand "packaging-probe-web" { } ''
     install -Dm644 -t "$out/web" ${webSrc}/{demo.css,demo.js}
     cp "$out/web/demo.css" "$out/extra.css"

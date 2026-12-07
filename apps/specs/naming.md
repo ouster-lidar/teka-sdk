@@ -18,11 +18,9 @@ Web assets install under `usr/lib/teka/app/web/`.
 | Shared web helper (DDI install) | `/usr/lib/teka/app/web/app-api.js` | TekaOS loads it before the panel script |
 | App panel JS global | `tekaAppApi(defaultId)` | app panels call this helper |
 
-The Ouster viewers use distinct IDs and roles: `hello-ouster-world` is the direct SDK viewer, and `hello-ouster-dynamo` preserves the advanced FrameSet and tracked-object workflow. See [hello-ouster-viewers.md](hello-ouster-viewers.md).
+The Ouster viewers use distinct IDs and roles: `hello-ouster-world` is the direct SDK viewer, and `hello-ouster-dynamo` preserves the advanced FrameSet and tracked-object workflow. See [hello-ouster-viewers.md](https://github.com/ouster-lidar/teka-example-apps/blob/main/apps/specs/hello-ouster-viewers.md).
 
-## Example discovery
-
-Each directory under `examples/` with a `package.nix` is discovered as an app. Cargo lockfile updates find projects from `Cargo.toml`, and app-specific image checks from `tests/image-check.nix`.
+Source paths refer to the [teka-example-apps](https://github.com/ouster-lidar/teka-example-apps) repository, which documents its example layout and discovery.
 
 ## Package names and identity
 

@@ -9,13 +9,13 @@ Develop apps with the Rust SDK and `teka` CLI, start from an example without clo
 
 ## Start here
 
-- **Recommended demo:** [`hello-ouster-world`](apps/examples/hello-ouster-world/README.md) opens OSF files or a live sensor with the Ouster SDK, and supports browser display and recording.
+- **Recommended demo:** [`hello-ouster-world`](https://github.com/ouster-lidar/teka-example-apps/blob/main/apps/examples/hello-ouster-world/README.md) opens OSF files or a live sensor with the Ouster SDK, and supports browser display and recording.
 - [`hello-world`](apps/examples/hello-world/README.md) is a minimal oneshot smoke test.
-- [`hello-webui`](apps/examples/hello-webui/README.md) is a static web UI with no backend.
-- [`hello-gpio`](apps/examples/hello-gpio/README.md) toggles GPIO lines at 1 Hz from Python or C++.
+- [`hello-webui`](https://github.com/ouster-lidar/teka-example-apps/blob/main/apps/examples/hello-webui/README.md) is a static web UI with no backend.
+- [`hello-gpio`](https://github.com/ouster-lidar/teka-example-apps/blob/main/apps/examples/hello-gpio/README.md) toggles GPIO lines at 1 Hz from Python or C++.
 
 `teka app init --example NAME` starts from `hello-world`, `hello-webui`, or `hello-ouster-world`.
-Browse [all examples](apps/examples/); each app has its own README.
+Browse [all examples](https://github.com/ouster-lidar/teka-example-apps/tree/main/apps/examples/); each app has its own README.
 
 ## Quick start
 

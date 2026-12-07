@@ -16,15 +16,6 @@ lib.genAttrs (lib.attrNames sdk.packages) (
         nixpkgs = sdk.inputs.nixpkgs;
       };
       signed-images = pkgs.callPackage ./signed-images.nix { inherit sdk; };
-      hello-llm-runtime = pkgs.runCommand "hello-llm-runtime-check" { } ''
-        TEKA_RUNNER=${sdk.packages.${system}.teka-runner}/bin/teka-runner \
-          ${pkgs.python3}/bin/python3 ${../../.}/apps/examples/hello-llm/tests/runtime.py
-        touch "$out"
-      '';
-      hello-ouster-world-startup = pkgs.runCommand "hello-ouster-world-startup-check" { } ''
-        ${pkgs.python3}/bin/python3 ${../../.}/apps/examples/hello-ouster-world/tests/startup.py
-        touch "$out"
-      '';
       example-templates = import ./templates.nix { inherit sdk system; };
     }
     // import ./app-packaging.nix { inherit sdk system; }

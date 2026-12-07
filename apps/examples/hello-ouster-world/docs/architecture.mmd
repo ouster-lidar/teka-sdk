@@ -1,9 +1,0 @@
-flowchart LR
-    MC[Teka sensors roster] -->|WebSocket| API[World backend]
-    UI[Browser controls] <-->|HTTP and WebSocket| API
-    API -->|apply source and status| VIZ[Ouster SDK SimpleViz]
-    OSF[OSF file] --> VIZ
-    SENSOR[Ouster sensor] -->|UDP 7502 / 7503| VIZ
-    VIZ -->|Wayland| HDMI[HDMI display]
-    VIZ -->|capture stream| UI
-    VIZ -->|optional recording| REC[/srv/recordings]
