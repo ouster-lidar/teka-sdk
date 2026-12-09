@@ -2975,7 +2975,6 @@ dependencies = [
  "serde",
  "serde_repr",
  "socket2",
- "tokio",
  "uds_windows",
  "uuid",
  "windows-sys 0.61.2",
@@ -3115,6 +3114,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "rustix",
+ "socket2",
  "tracing",
  "windows-sys 0.61.2",
 ]
