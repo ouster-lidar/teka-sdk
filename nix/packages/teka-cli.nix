@@ -77,6 +77,8 @@ craneLib.buildPackage (
     ]
     ++ lib.optionals stdenv.hostPlatform.isLinux [
       buildPackages.cryptsetup
+      buildPackages.dbus
+      buildPackages.gnome-keyring
       buildPackages.sbsigntool
     ];
     postInstall = ''

@@ -1507,6 +1507,76 @@ fn device_list_retains_connections_without_credentials() {
     assert!(!warning.contains("secret"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn box_password_round_trips_through_secret_service() {
+    let tools = ["dbus-run-session", "gnome-keyring-daemon"];
+    if let Some(missing) = tools.iter().find(|tool| {
+        !Command::new("sh")
+            .args(["-c", "command -v \"$1\"", "sh", tool])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }) {
+        eprintln!("skipping: {missing} not found");
+        return;
+    }
+    let d = TempDir::new().unwrap();
+    let run = d.path().join("run");
+    fs::create_dir(&run).unwrap();
+    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    // Nix dbus lacks /etc/dbus-1/session.conf; a private config also avoids host activation.
+    let bus_config = d.path().join("session.conf");
+    fs::write(
+        &bus_config,
+        format!(
+            r#"<busconfig><type>session</type><listen>unix:dir={}</listen>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/>
+<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"#,
+            run.display()
+        ),
+    )
+    .unwrap();
+    let select = |url: &str, password: Option<&str>| {
+        let teka = cli(d.path());
+        let mut c = Command::new("dbus-run-session");
+        for (key, value) in teka.get_envs() {
+            match value {
+                Some(value) => c.env(key, value),
+                None => c.env_remove(key),
+            };
+        }
+        if let Some(password) = password {
+            c.env("TEKA_PASSWORD", password);
+        }
+        c.current_dir(d.path())
+            .env("HOME", d.path())
+            .env("XDG_RUNTIME_DIR", &run)
+            .arg(format!("--config-file={}", bus_config.display()))
+            .args(["--", "sh", "-c"])
+            .arg(
+                "printf keyring | gnome-keyring-daemon --daemonize --login >/dev/null && \
+                 gnome-keyring-daemon --start --components=secrets >/dev/null && exec \"$@\"",
+            )
+            .args(["sh", env!("CARGO_BIN_EXE_teka"), "box", "select", url])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let auth = ("200 OK", r#"{"enforcement":true}"#);
+    let (url, server) = serve(vec![
+        auth,
+        ("200 OK", "{}"),
+        ("200 OK", r#"{"hostname":"keyring-box"}"#),
+        auth,
+        ("200 OK", "{}"),
+    ]);
+    success(&select(&url, Some("saved-password")));
+    success(&select(&url, None));
+    let requests = server.join().unwrap();
+    assert_eq!(requests[4].line, "POST /api/v1/auth/login HTTP/1.1");
+    assert!(String::from_utf8_lossy(&requests[4].body).contains("saved-password"));
+}
+
 #[test]
 fn box_select_prefers_an_exact_saved_id_and_skips_discovery() {
     let d = TempDir::new().unwrap();
