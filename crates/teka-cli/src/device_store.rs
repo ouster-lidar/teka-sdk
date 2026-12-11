@@ -465,8 +465,9 @@ fn linux_store<T>(
         bail!("Secret Service session bus is unavailable; set TEKA_PASSWORD for automation");
     }
     // The user session bus provides local IPC; credentials stay in the OS keyring.
+    // secret_service::Error repeats its zbus source in Display; keep only Display.
     let service = SecretService::connect(EncryptionType::Plain)
-        .context("Secret Service provider is unavailable")?;
+        .map_err(|error| anyhow!("Secret Service provider is unavailable: {error}"))?;
     let collection = service
         .get_default_collection()
         .context("Secret Service default collection is unavailable")?;
