@@ -1536,7 +1536,7 @@ fn box_password_round_trips_through_secret_service() {
         ),
     )
     .unwrap();
-    let select = |url: &str, password: Option<&str>| {
+    let select = |url: &str, password: Option<&str>, unlock: bool| {
         let teka = cli(d.path());
         let mut c = Command::new("dbus-run-session");
         for (key, value) in teka.get_envs() {
@@ -1553,10 +1553,14 @@ fn box_password_round_trips_through_secret_service() {
             .env("XDG_RUNTIME_DIR", &run)
             .arg(format!("--config-file={}", bus_config.display()))
             .args(["--", "sh", "-c"])
-            .arg(
-                "printf keyring | gnome-keyring-daemon --daemonize --login >/dev/null && \
-                 gnome-keyring-daemon --start --components=secrets >/dev/null && exec \"$@\"",
-            )
+            .arg(format!(
+                "{}gnome-keyring-daemon --start --components=secrets >/dev/null && exec \"$@\"",
+                if unlock {
+                    "printf keyring | gnome-keyring-daemon --daemonize --login >/dev/null && "
+                } else {
+                    ""
+                }
+            ))
             .args(["sh", env!("CARGO_BIN_EXE_teka"), "box", "select", url])
             .stdin(Stdio::null())
             .output()
@@ -1569,9 +1573,19 @@ fn box_password_round_trips_through_secret_service() {
         ("200 OK", r#"{"hostname":"keyring-box"}"#),
         auth,
         ("200 OK", "{}"),
+        auth,
     ]);
-    success(&select(&url, Some("saved-password")));
-    success(&select(&url, None));
+    success(&select(&url, Some("saved-password"), true));
+    success(&select(&url, None, true));
+    // Without --login the keyring stays locked; scripts must fail rather than prompt.
+    let out = select(&url, None, false);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Rerun this command in a terminal to unlock it"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Unlocking"), "{stderr}");
     let requests = server.join().unwrap();
     assert_eq!(requests[4].line, "POST /api/v1/auth/login HTTP/1.1");
     assert!(String::from_utf8_lossy(&requests[4].body).contains("saved-password"));

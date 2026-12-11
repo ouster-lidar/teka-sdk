@@ -9,7 +9,7 @@ use secret_service::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 #[cfg(target_os = "linux")]
-use std::collections::HashMap;
+use std::{collections::HashMap, io::IsTerminal};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -397,10 +397,14 @@ pub(crate) struct SavedPassword {
 
 impl Config {
     pub(crate) fn password(&self, url: &str) -> Result<Option<SavedPassword>> {
+        self.password_with_unlock(url, true)
+    }
+
+    fn password_with_unlock(&self, url: &str, allow_unlock: bool) -> Result<Option<SavedPassword>> {
         let Some(box_id) = self.id_for_url(url)? else {
             return Ok(None);
         };
-        if let Some(secret) = get(Key::BoxId(box_id))? {
+        if let Some(secret) = get(Key::BoxId(box_id), allow_unlock)? {
             let secret: Secret =
                 serde_json::from_str(&secret).context("invalid saved box credential")?;
             if secret.endpoint == url {
@@ -413,7 +417,8 @@ impl Config {
         if endpoint_hostname(url)?.is_none() {
             return Ok(None);
         }
-        Ok(get(Key::LegacyUrl(url))?.map(|password| SavedPassword {
+        let legacy = get(Key::LegacyUrl(url), allow_unlock)?;
+        Ok(legacy.map(|password| SavedPassword {
             password,
             legacy: true,
         }))
@@ -425,8 +430,8 @@ fn decode_password(bytes: Vec<u8>) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn get(key: Key<'_>) -> Result<Option<String>> {
-    linux_store(key, |_, item, _| {
+fn get(key: Key<'_>, allow_unlock: bool) -> Result<Option<String>> {
+    linux_store(key, allow_unlock, |_, item, _| {
         item.map(|item| decode_password(item.get_secret()?))
             .transpose()
     })
@@ -435,7 +440,7 @@ fn get(key: Key<'_>) -> Result<Option<String>> {
 #[cfg(target_os = "linux")]
 fn set(key: Key<'_>, password: Option<&str>, sn: Option<&str>) -> Result<()> {
     let label = key.label()?;
-    linux_store(key, |collection, item, attrs| {
+    linux_store(key, false, |collection, item, attrs| {
         let attrs = attrs.into_iter().chain(sn.map(|sn| ("sn", sn))).collect();
         match (item, password.map(str::as_bytes)) {
             (Some(item), Some(secret)) => {
@@ -454,8 +459,14 @@ fn set(key: Key<'_>, password: Option<&str>, sn: Option<&str>) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn unlock_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+#[cfg(target_os = "linux")]
 fn linux_store<T>(
     key: Key<'_>,
+    allow_unlock: bool,
     operation: impl FnOnce(&Collection<'_>, Option<Item<'_>>, HashMap<&str, &str>) -> Result<T>,
 ) -> Result<T> {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
@@ -476,9 +487,26 @@ fn linux_store<T>(
         Key::LegacyUrl(_) => "url",
     };
     let attrs = HashMap::from([("service", SERVICE), (attribute, key.value())]);
-    let items = service.search_items(attrs.clone())?;
+    let mut items = service.search_items(attrs.clone())?;
     if collection.is_locked()? || !items.locked.is_empty() {
-        bail!("Secret Service collection is locked; unlock it before using teka");
+        const LOCKED: &str =
+            "Secret Service collection is locked. Rerun this command in a terminal to unlock it";
+        ensure!(allow_unlock && unlock_terminal(), LOCKED);
+        // Sessions without a PAM login (e.g. WSL2) start the keyring locked.
+        crate::build_check::progress(
+            "Unlocking the Secret Service keyring; enter its password in the pop-up prompt...",
+        );
+        if collection.is_locked()? {
+            collection.unlock().context(LOCKED)?;
+        }
+        // unlock_all prompts on "/" and fails when given no items.
+        if !items.locked.is_empty() {
+            service
+                .unlock_all(&items.locked.iter().collect::<Vec<_>>())
+                .context(LOCKED)?;
+        }
+        items = service.search_items(attrs.clone())?;
+        ensure!(items.locked.is_empty(), LOCKED);
     }
     ensure!(items.unlocked.len() <= 1, "ambiguous Secret Service match");
     let item = items.unlocked.into_iter().next();
@@ -486,7 +514,7 @@ fn linux_store<T>(
 }
 
 #[cfg(target_os = "macos")]
-fn get(key: Key<'_>) -> Result<Option<String>> {
+fn get(key: Key<'_>, _allow_unlock: bool) -> Result<Option<String>> {
     let _interaction = SecKeychain::user_interaction_allowed()?
         .then(SecKeychain::disable_user_interaction)
         .transpose()?;
@@ -532,6 +560,24 @@ struct CredentialUpdate {
     previous_sn: Option<String>,
 }
 
+fn edit_config(prepare: impl Fn(&mut Config) -> Result<Vec<CredentialUpdate>>) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if unlock_terminal() {
+        // A keyring dialog can stay open indefinitely while other commands need config.lock.
+        for update in prepare(&mut connections()?)? {
+            linux_store(Key::BoxId(&update.box_id), true, |_, _, _| Ok(()))?;
+            for url in &update.legacy_urls {
+                linux_store(Key::LegacyUrl(url), true, |_, _, _| Ok(()))?;
+            }
+        }
+    }
+
+    let _lock = lock_config()?;
+    let mut config = connections()?;
+    let updates = prepare(&mut config)?;
+    save_with_credentials(&updates, || save_config(&config))
+}
+
 fn save_with_credentials(
     updates: &[CredentialUpdate],
     save: impl FnOnce() -> Result<()>,
@@ -540,7 +586,7 @@ fn save_with_credentials(
     let result = (|| {
         for update in updates {
             let key = Key::BoxId(&update.box_id);
-            let old = get(key)?;
+            let old = get(key, false)?;
             let old_sn = old
                 .as_deref()
                 .map(serde_json::from_str::<Secret>)
@@ -564,7 +610,7 @@ fn save_with_credentials(
             }
             for url in &update.legacy_urls {
                 let key = Key::LegacyUrl(url);
-                if let Some(password) = get(key)? {
+                if let Some(password) = get(key, false)? {
                     rollback.push((key, Some(password), update.previous_sn.clone()));
                     set(key, None, None)?;
                 }
@@ -590,7 +636,7 @@ pub(crate) fn migrate_password(url: &str, password: &str) -> Result<()> {
     let _lock = lock_config()?;
     let config = connections()?;
     if config
-        .password(url)?
+        .password_with_unlock(url, false)?
         .is_some_and(|saved| saved.legacy && saved.password == password)
     {
         let box_id = config
@@ -621,8 +667,13 @@ pub(crate) struct Connection<'a> {
 }
 
 pub(crate) fn save_selection(selection: &[Connection<'_>]) -> Result<()> {
-    let _lock = lock_config()?;
-    let mut config = connections()?;
+    edit_config(|config| prepare_selection(config, selection))
+}
+
+fn prepare_selection(
+    config: &mut Config,
+    selection: &[Connection<'_>],
+) -> Result<Vec<CredentialUpdate>> {
     let mut selected = BTreeSet::new();
     let mut updates = Vec::new();
     for Connection {
@@ -693,12 +744,14 @@ pub(crate) fn save_selection(selection: &[Connection<'_>]) -> Result<()> {
         records.get_mut(&hostname).unwrap()["selected"] = json!(false);
     }
 
-    save_with_credentials(&updates, || save_config(&config))
+    Ok(updates)
 }
 
 pub(crate) fn forget_connection(url: &str) -> Result<()> {
-    let _lock = lock_config()?;
-    let mut config = connections()?;
+    edit_config(|config| Ok(vec![prepare_forget(config, url)?]))
+}
+
+fn prepare_forget(config: &mut Config, url: &str) -> Result<CredentialUpdate> {
     let box_id = config
         .id_for_url(url)?
         .context("saved box changed; retry forget")?
@@ -713,11 +766,10 @@ pub(crate) fn forget_connection(url: &str) -> Result<()> {
     if endpoint_hostname(&record.url)?.is_some() {
         legacy_urls.insert(record.url);
     }
-    let update = CredentialUpdate {
+    Ok(CredentialUpdate {
         box_id,
         legacy_urls,
         secret: None,
         previous_sn: record.metadata.sn,
-    };
-    save_with_credentials(&[update], || save_config(&config))
+    })
 }
