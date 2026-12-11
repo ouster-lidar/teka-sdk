@@ -54,7 +54,7 @@ All erofs app images use `teka.lib.mkAppImage`:
 
 | Group | Services |
 |-------|----------|
-| Examples | [App directories](../examples/) |
+| Examples | [teka-example-apps](https://github.com/ouster-lidar/teka-example-apps) |
 
 ## Verify
 

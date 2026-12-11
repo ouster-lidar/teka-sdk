@@ -6,11 +6,6 @@
 
     crane.url = "github:ipetkov/crane/master";
 
-    jetpack = {
-      url = "github:anduril/jetpack-nixos";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
     rustsecAdvisoryDb = {
       url = "github:RustSec/advisory-db";
       flake = false;
@@ -22,8 +17,8 @@
       self,
       nixpkgs,
       crane,
-      jetpack,
       rustsecAdvisoryDb,
+      ...
     }:
     let
       inherit (nixpkgs) lib;
@@ -39,7 +34,6 @@
           inherit nixpkgsRev;
           craneLib = crane.mkLib pkgs;
           advisoryDb = rustsecAdvisoryDb;
-          sdkRef = if self ? rev then "github:ouster-lidar/teka-sdk/${self.rev}" else null;
         };
       perSystem = lib.genAttrs systems (
         system:
@@ -52,11 +46,8 @@
           };
         }
       );
-      examples = import ./apps {
-        sdk = self;
-        inherit jetpack;
-      };
       outputFor = name: lib.mapAttrs (_: outputs: outputs.${name}) perSystem;
+      examples = import ./apps { sdk = self; };
     in
     {
       lib = {
@@ -77,7 +68,7 @@
       packages = lib.mapAttrs (
         system: outputs: (examples.packages.${system} or { }) // outputs.packages
       ) perSystem;
-      apps = lib.recursiveUpdate (outputFor "apps") examples.apps;
+      apps = outputFor "apps";
       devShells = outputFor "devShells";
       checks = lib.recursiveUpdate (outputFor "checks") examples.checks;
 

@@ -3,21 +3,10 @@ let
   inherit (pkgs) lib;
   inherit (pkgs.stdenv.hostPlatform) system;
   buildSystem = if pkgs.stdenv.hostPlatform.isDarwin then "aarch64-linux" else system;
-  apps = [
-    "hello-http"
-    "hello-ouster-world"
-    "hello-pub"
-    "hello-slidev"
-    "hello-sub"
-    "hello-wayland-gpu"
-    "hello-webui"
-    "hello-world"
-  ];
   roots = [
     sdk.packages.${system}.teka
     sdk.packages.${buildSystem}.teka-runner
-  ]
-  ++ map (app: sdk.packages.${buildSystem}.${app}.targets.aarch64-linux) apps;
+  ];
   # Capture this flake's derivations: re-evaluating its store copy loses Git metadata.
   installables = map (drv: "${builtins.unsafeDiscardOutputDependency drv.drvPath}^*") roots;
   manifest = pkgs.writeText "cache-root.nix" ''
@@ -39,7 +28,7 @@ pkgs.writeShellApplication {
   text = ''
     usage() {
       echo 'Usage: nix run .#publish-cache -- [--dry-run] [PIN]'
-      echo 'Push the preferred apps and their build dependencies; optionally pin this checkout.'
+      echo 'Push the CLI, runner and their build dependencies; optionally pin this checkout.'
     }
     dry_run=false
     if [[ "''${1:-}" == --help ]]; then usage; exit 0; fi
@@ -54,7 +43,7 @@ pkgs.writeShellApplication {
     temporary=$(mktemp -d)
     trap 'rm -rf "$temporary"' EXIT
 
-    nix build --no-update-lock-file --json --out-link "$temporary/apps" \
+    nix build --no-update-lock-file --json --out-link "$temporary/roots" \
       ${lib.escapeShellArgs installables} > "$temporary/builds.json"
     mapfile -t derivations < <(jq -r '.[].drvPath' "$temporary/builds.json")
     # Traverse derivations so build-only outputs survive the release pin too.

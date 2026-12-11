@@ -11,7 +11,6 @@
   openssl,
   pkg-config,
   portable ? false,
-  sdkRef ? null,
   nixpkgsRev ? (builtins.fromJSON (builtins.readFile ../../flake.lock)).nodes.nixpkgs.locked.rev,
 }:
 let
@@ -62,7 +61,6 @@ craneLib.buildPackage (
   common
   // {
     inherit cargoArtifacts;
-    TEKA_SDK_REF = sdkRef;
     nativeBuildInputs = [ installShellFiles ];
     checkInputs = [ openssl ];
     nativeCheckInputs = [

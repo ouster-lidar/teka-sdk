@@ -58,7 +58,6 @@ in
 assert pkgs.lib.all (name: builtins.hasAttr name sdk.inputs) [
   "nixpkgs"
   "crane"
-  "jetpack"
   "rustsecAdvisoryDb"
 ];
 assert acceptsChecks [ "x86_64-linux" ] [ fixture ];
@@ -109,21 +108,28 @@ assert package.pname == "packaging-probe";
 assert package.version == "1.2.3-rc.1";
 assert
   package.tpkFileName == "packaging-probe-${system}-v1.2.3-rc.1+20260102030405.gabc1234.nf16d05e.tpk";
-assert sdk.packages.${system}.hello-world.version == "0.2.0";
-assert sdk.teka.apps.hello-firefox.path == "apps/examples/hello-firefox";
 assert
   let
-    apps =
+    app =
+      root:
       (sdk.lib.mkAppOutputs {
-        self.outPath = ./fixtures;
-        apps = [
-          fixture
-          { package = ../examples/hello-world/package.nix; }
-        ];
-      }).teka.apps;
+        self.outPath = root;
+        apps = [ fixture ];
+      }).teka.apps.packaging-probe;
+    appPath = root: (app root).path;
   in
-  apps.packaging-probe.path == "." && apps.hello-world.path == null;
-assert builtins.attrNames sdk.teka.apps.hello-world == [ "path" ];
+  builtins.attrNames (app ./fixtures) == [ "path" ]
+  && appPath ./fixtures == "."
+  && appPath ./. == "fixtures"
+  && appPath ./fixtures/web == null;
+assert builtins.attrNames sdk.teka.apps == [ "hello-world" ];
+assert sdk.teka.apps.hello-world.path == "apps/examples/hello-world";
+assert sdk.packages.${system}.hello-world.version == "0.2.0";
+assert
+  builtins.attrNames sdk.templates == [
+    "default"
+    "hello-world"
+  ];
 assert sdk.templates.default.path == sdk.templates.hello-world.path;
 pkgs.runCommand "sdk-api" { } ''
   PATH=/host/bin LD_LIBRARY_PATH=/host/driver/lib ${clientEnvProbe} > inherited-env

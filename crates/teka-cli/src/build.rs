@@ -292,7 +292,7 @@ fn example_catalog(explicit: Option<&Path>) -> Result<ExampleCatalog> {
     if let Some(catalog) = find_catalog(explicit, "templates", |directory| {
         let reference = flake_reference(directory)?;
         let pinned = pin_local_templates(&reference);
-        // A project without a commit can still fall through to the bundled catalog.
+        // A project without a commit can still fall through to the examples flake.
         let Some(TemplateExports { names, is_sdk }) =
             template_exports(pinned.as_deref().unwrap_or(&reference))?
         else {
@@ -307,13 +307,14 @@ fn example_catalog(explicit: Option<&Path>) -> Result<ExampleCatalog> {
     })? {
         return Ok(catalog);
     }
-    let reference = default_sdk_reference()?;
-    let TemplateExports { names, .. } = template_exports(reference)?
+    // This flake is not the SDK, so leave its teka-sdk input alone.
+    const EXAMPLES_FLAKE: &str = "github:ouster-lidar/teka-example-apps";
+    let TemplateExports { names, .. } = template_exports(EXAMPLES_FLAKE)?
         .context("default template provider has no templates output")?;
     Ok(ExampleCatalog {
-        reference: reference.to_owned(),
+        reference: EXAMPLES_FLAKE.to_owned(),
         names,
-        sdk_pin: Some(reference.to_owned()),
+        sdk_pin: None,
     })
 }
 
@@ -341,12 +342,6 @@ fn pin_local_templates(reference: &str) -> Result<String> {
         .as_str()
         .context("template source metadata has no URL")?
         .to_owned())
-}
-
-fn default_sdk_reference() -> Result<&'static str> {
-    option_env!("TEKA_SDK_REF")
-        .filter(|reference| !reference.is_empty())
-        .context("this build has no pinned SDK; use --flake or TEKA_APPS_FLAKE_ROOT with a tested SDK checkout")
 }
 
 fn git_root(directory: &Path) -> Option<&Path> {

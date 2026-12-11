@@ -25,8 +25,8 @@ Choose and commit the version when preparing a release. Keep it unchanged during
 ## Prepare the release commit
 
 1. Choose the version and update `workspace.package.version` in the root `Cargo.toml`.
-2. Update the `teka` dependency version in `crates/teka-cli/Cargo.toml` to the same version. Review the independent manifests under `apps/examples/` and update their `teka` requirements as needed, especially across a breaking minor bump. Example app versions remain independent.
-3. Refresh the workspace `Cargo.lock` and any affected example lockfiles with Cargo. Review the diff and avoid unrelated dependency upgrades. Verify the resulting workspace with `cargo metadata --locked --no-deps --format-version 1` in the development shell.
+2. Update the `teka` dependency version in `crates/teka-cli/Cargo.toml` to the same version. Example apps live in [teka-example-apps](https://github.com/ouster-lidar/teka-example-apps); after the release, review their `teka` requirements there, especially across a breaking minor bump. Example app versions remain independent.
+3. Refresh the workspace `Cargo.lock` with Cargo. Review the diff and avoid unrelated dependency upgrades. Verify the resulting workspace with `cargo metadata --locked --no-deps --format-version 1` in the development shell.
 4. Commit the version changes with a subject such as `release: Prepare v0.1.1` and a body describing the release's motivation and scope in bullets. Get the release commit onto the release branch before tagging it.
 
 Keep the release's `flake.lock` committed. Updating Nix inputs is a separate choice, not a required part of bumping the version.
