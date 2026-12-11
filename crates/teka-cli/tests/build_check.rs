@@ -529,7 +529,7 @@ esac
             .checked(0);
         assert_eq!(
             version.stdout,
-            concat!("teka-build-vm ", env!("CARGO_PKG_VERSION"), "\n")
+            concat!("teka-build-vm ", env!("TEKA_VERSION"), "\n")
         );
     }
     host.missing(&["data/teka-build-vm/manual", "data/teka-build-vm/vm.log"]);

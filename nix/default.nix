@@ -90,7 +90,8 @@ rec {
     inherit (packages) teka teka-runner;
     inherit (teka.cargoChecks) clippy fmt audit;
     teka-dist = pkgs.callPackage ./tests/dist.nix {
-      inherit (teka) dist version;
+      inherit (teka) dist;
+      version = teka.versionString;
       inherit system;
     };
   }

@@ -32,6 +32,7 @@
         pkgs:
         pkgs.callPackage ./nix/packages/teka-cli.nix {
           inherit nixpkgsRev;
+          gitRev = self.shortRev or self.dirtyShortRev or null;
           craneLib = crane.mkLib pkgs;
           advisoryDb = rustsecAdvisoryDb;
         };

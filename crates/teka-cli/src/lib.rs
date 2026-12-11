@@ -21,7 +21,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 
 #[derive(Debug, Parser)]
-#[command(name = "teka", version, about = "Tools for Teka systems and apps")]
+#[command(name = "teka", version = env!("TEKA_VERSION"), about = "Tools for Teka systems and apps")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,

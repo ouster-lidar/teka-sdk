@@ -43,7 +43,7 @@ const LABEL: &str = "com.teka.build-vm";
 #[derive(Parser)]
 #[command(
     name = "teka-build-vm",
-    version,
+    version = env!("TEKA_VERSION"),
     about = "Linux build VM for Apple silicon"
 )]
 struct Cli {

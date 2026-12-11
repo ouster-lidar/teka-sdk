@@ -8,7 +8,7 @@ Release the SDK and CLI together using one version:
 |----------|---------|
 | Git tag and GitHub release title | `v0.1.0` |
 | Cargo workspace and Nix package version | `0.1.0` |
-| CLI version output | `teka 0.1.0` |
+| CLI version output | `teka 0.1.0 (abc1234)` |
 | Pinned Nix reference | `github:ouster-lidar/teka-sdk/v0.1.0#teka` |
 
 The root `Cargo.toml` (`workspace.package.version`) is the source of truth. Both crates inherit it, and the Nix packages read it directly. The `v` prefix belongs only in tags and release titles; [Nix accepts tags as flake references](https://nix.dev/manual/nix/2.28/command-ref/new-cli/nix3-flake.html).
@@ -41,7 +41,7 @@ nix build .#teka.dist --out-link result-release
 ./result-release/bin/teka --version
 ```
 
-Confirm the reported version matches the proposed tag without its `v` prefix. `nix flake check` runs checks for the current system, so run it on both platforms. The existing `teka-dist` check validates the portable binary, version, checksums, and platform linkage. Also run `nix run .#test-build-init` on both platforms for an installation smoke test before publishing.
+Confirm the reported version matches the proposed tag without its `v` prefix and the hash is the release commit without a `-dirty` suffix. `nix flake check` runs checks for the current system, so run it on both platforms. The existing `teka-dist` check validates the portable binary, version, checksums, and platform linkage. Also run `nix run .#test-build-init` on both platforms for an installation smoke test before publishing.
 
 Each builder produces a portable executable and a single-platform `SHA256SUMS`:
 

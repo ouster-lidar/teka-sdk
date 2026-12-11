@@ -11,6 +11,7 @@
   openssl,
   pkg-config,
   portable ? false,
+  gitRev ? null,
   nixpkgsRev ? (builtins.fromJSON (builtins.readFile ../../flake.lock)).nodes.nixpkgs.locked.rev,
 }:
 let
@@ -61,6 +62,7 @@ craneLib.buildPackage (
   common
   // {
     inherit cargoArtifacts;
+    TEKA_GIT_REV = gitRev;
     nativeBuildInputs = [ installShellFiles ];
     checkInputs = [ openssl ];
     nativeCheckInputs = [
@@ -90,6 +92,7 @@ craneLib.buildPackage (
     '';
     passthru = {
       inherit cargoChecks;
+      versionString = common.version + lib.optionalString (gitRev != null) " (${gitRev})";
       clippy = cargoChecks.clippy;
     };
     meta = {

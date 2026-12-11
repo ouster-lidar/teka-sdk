@@ -263,7 +263,7 @@ fn initialize() -> Result<()> {
     let version = checked_output(Command::new(&destination).arg("--version"))
         .context("verify installed teka --version")?;
     ensure!(
-        version.trim() == concat!("teka ", env!("CARGO_PKG_VERSION")),
+        version.trim() == concat!("teka ", env!("TEKA_VERSION")),
         "installed teka returned an unexpected version: {}",
         version.trim()
     );

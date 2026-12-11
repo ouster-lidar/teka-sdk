@@ -204,7 +204,7 @@ Agent-facing requirements. Commit spec changes before implementing behavior chan
 - Portable outputs resolve UKI verifiers on `PATH`, with no embedded Nix-store paths. Linux binaries are static; Apple Silicon binaries statically link third-party libraries and retain macOS system linkage.
 - The root flake exposes `teka.dist` for the selected system: a directory containing `teka-<system>` and `SHA256SUMS` with relative filenames. The distribution must have no store references (`allowedReferences = [ ]`).
 - Set `meta.mainProgram = "teka"` and provide relative `bin/teka` and `bin/teka-<system>` links so `nix run` and `nix shell` can execute the distribution.
-- Read release versions from the root workspace Cargo manifest. Distribution checks cover checksums, copied executable behavior, platform linkage and completions.
+- Read release versions from the root workspace Cargo manifest. Distribution checks cover checksums, copied executable behavior, platform linkage and completions. `--version` appends the short git revision, with `-dirty` for uncommitted changes, when built from a git checkout or the flake.
 - `bootstrap.sh` supports `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`. Resolve or interactively install Nix, check its features and store, build portable Teka, then invoke `build init`.
 - Keep bootstrap's portable output rooted under `${XDG_DATA_HOME:-$HOME/.local/share}/teka`.
 - Source checkouts install through root `bootstrap.sh`; downloaded portable executables install through `teka build init`. Workflow docs use plain `teka` commands and link to the installation guide.
